@@ -469,6 +469,9 @@ jobs:
     if: needs.prepare.outputs.released == 'true' && inputs.consumers != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment:
+      name: release
+      deployment: false
     permissions: {}
     steps:
       - name: Check the consumers
