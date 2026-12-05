@@ -110,7 +110,6 @@ jobs:
       dry-run: ${{ inputs.dry-run == true }}
       app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
     secrets:
-      packages-read-token: ${{ secrets.PACKAGES_READ_TOKEN }}
       app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 ```
 
@@ -254,8 +253,8 @@ jobs:
 
 Changes follow the workspace flow: task branch → `integration` → `dev` → `main`.
 
-- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck), then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
-- `release.yml`: started by `merge-to-main.yml`, or by a push to `main` made by a person, creates the next patch release (`gh release create` on the pushed commit, with generated notes) after the highest `vX.Y.Z` tag.
+- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck), then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. When the merge was made and the start failed, a re-run finds nothing to merge and starts nothing: if the head of `main` has no `vX.Y.Z` tag, start the release by hand (`gh workflow run release.yml --repo blkndn/composite --ref main`). Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
+- `release.yml`: started on `main` by `merge-to-main.yml`, by hand, or by a push to `main` made by a person, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing.
 - `auto-merge.yml`: enables auto-merge on Dependabot's minor and patch updates of the workflows into `integration`. It needs **Settings → General → Allow auto-merge** enabled in this repository.
 - `dependabot.yml`: daily `github-actions` updates into `integration`.
 
