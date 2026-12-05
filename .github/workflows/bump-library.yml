@@ -57,6 +57,9 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: release
+      deployment: false
     permissions: {}
     steps:
       - name: Check the release
