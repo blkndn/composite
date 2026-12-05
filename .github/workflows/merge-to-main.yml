@@ -34,9 +34,25 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: write
+      actions: write
     steps:
       - name: Merge dev into main
+        id: merge
         env:
-          GH_TOKEN: ${{ secrets.MY_GITHUB_PAT }}
-        run: gh api -X POST "repos/$GITHUB_REPOSITORY/merges" -f base=main -f head="$GITHUB_SHA" -f commit_message="Merge dev into main" --silent
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          merged=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merges" -f base=main -f head="$GITHUB_SHA" -f commit_message="Merge dev into main" --jq '.sha // empty')
+          echo "commit=$merged" >> "$GITHUB_OUTPUT"
+          if [ -n "$merged" ]; then
+            echo "Merged dev into main as $merged." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "main already held $GITHUB_SHA: nothing was merged and no release is started." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Start the release, which a merge made with the workflow's token does not start
+        if: steps.merge.outputs.commit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main

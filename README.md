@@ -58,6 +58,8 @@ Pass each one explicitly; never `secrets: inherit`.
 | `packages-read-token` | token that reads the other Bulkynaden packages while building; `GITHUB_TOKEN` when absent |
 | `app-private-key` | private key of the release GitHub App; used only to mint a token for the consumers, with `contents: write` |
 
+The job that reads `app-private-key`, `notify-consumers`, names the environment `release` of the calling repository, without a deployment record. The key is a secret of that environment, `RELEASE_APP_PRIVATE_KEY`, and the caller still passes it by name: a secret that the caller does not pass is empty in a reusable workflow, also when the job names the environment that holds it. The environment's branch rule (`main`) decides which runs receive the key.
+
 Output: `version`, the released version, empty when nothing was released (also in a dry run).
 
 ### What the library needs
@@ -66,7 +68,7 @@ Output: `version`, the released version, empty when nothing was released (also i
 - A seed `.changes/v<latest published>.md`, so that changie continues from the published version.
 - changie's layout as the workflows read it: `changesDir: .changes`, `unreleasedDir: unreleased`, fragments ending in `.yaml`, `versionExt: md` (so a release's notes are `.changes/vX.Y.Z.md`) and `changelogPath: CHANGELOG.md`.
 - `build.gradle` takes its version from `-PreleaseVersion` (`0.0.0-SNAPSHOT` otherwise) and publishes with the `GITHUB_TOKEN` environment variable to the GitHub Packages registry of the repository that runs the release (`https://maven.pkg.github.com/<owner>/<this repository>`), with Gradle module metadata enabled (the default; do not disable `GenerateModuleMetadata`), because the registry checks look for `<artifact>-<version>.pom` and `.module` there. With `artifacts`, every listed project does so, under its project name, and `publishToMavenLocal` writes to the default local Maven repository (`~/.m2/repository`: no `maven.repo.local` and no `<localRepository>`), where `publish` checks each listed artifact before uploading.
-- The organisation variable `RELEASE_APP_CLIENT_ID` and secret `RELEASE_APP_PRIVATE_KEY`, and the App installed on every consumer with Contents and Pull requests write.
+- The organisation variable `RELEASE_APP_CLIENT_ID`, an environment `release` in the library's repository that allows the branch `main` and holds the secret `RELEASE_APP_PRIVATE_KEY`, and the App installed on every consumer with Contents and Pull requests write.
 
 ### Caller
 
@@ -108,7 +110,6 @@ jobs:
       dry-run: ${{ inputs.dry-run == true }}
       app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
     secrets:
-      packages-read-token: ${{ secrets.MY_GITHUB_PAT }}
       app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 ```
 
@@ -212,6 +213,8 @@ Runs in a library consumer when it receives `library-released`. It:
 |---|---|
 | `app-private-key` | private key of the release GitHub App; used only to mint a token for this repository with `contents: write` and `pull-requests: write` |
 
+The job names the environment `release` of the calling repository, without a deployment record: the key is the secret `RELEASE_APP_PRIVATE_KEY` of that environment, which allows the branch `main` (a `repository_dispatch` runs there), and the caller still passes it by name.
+
 ### Caller
 
 Educontrol's `.github/workflows/bump-library.yml`:
@@ -250,8 +253,8 @@ jobs:
 
 Changes follow the workspace flow: task branch → `integration` → `dev` → `main`.
 
-- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck), then merges `dev` into `main` with the personal token, so that the push starts `release.yml`. Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
-- `release.yml`: on a push to `main`, creates the next patch release (`gh release create` on the pushed commit, with generated notes) after the highest `vX.Y.Z` tag.
+- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck), then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. When the merge was made and the start failed, a re-run finds nothing to merge and starts nothing: if the head of `main` has no `vX.Y.Z` tag, start the release by hand (`gh workflow run release.yml --repo blkndn/composite --ref main`). Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
+- `release.yml`: started on `main` by `merge-to-main.yml`, by hand, or by a push to `main` made by a person, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing.
 - `auto-merge.yml`: enables auto-merge on Dependabot's minor and patch updates of the workflows into `integration`. It needs **Settings → General → Allow auto-merge** enabled in this repository.
 - `dependabot.yml`: daily `github-actions` updates into `integration`.
 
