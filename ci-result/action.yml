@@ -1,0 +1,32 @@
+name: CI result
+description: Fails when a job that the calling job needs failed or was cancelled. A job that did not run counts as passed.
+inputs:
+  needs:
+    description: The needs context of the calling job as JSON, toJSON(needs).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Judge the results of the needed jobs
+      shell: bash
+      env:
+        NEEDS: ${{ inputs.needs }}
+      run: |
+        if ! results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$NEEDS") || [ -z "$results" ]; then
+          echo "::error::The needs input is not the JSON of a needs context with at least one job"
+          exit 1
+        fi
+        failed=0
+        while read -r job result; do
+          case "$result" in
+            success | skipped)
+              echo "$job: $result"
+              ;;
+            *)
+              echo "::error::$job: $result"
+              failed=1
+              ;;
+          esac
+          echo "- \`$job\`: $result" >> "$GITHUB_STEP_SUMMARY"
+        done <<< "$results"
+        exit "$failed"

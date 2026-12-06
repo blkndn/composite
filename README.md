@@ -6,6 +6,9 @@ Shared CI building blocks of the Bulkynaden libraries (`blkndn/composite`):
 |---|---|---|
 | `.github/workflows/library-release.yml` | reusable workflow | each library's release caller (`package.yml`) |
 | `.github/workflows/bump-library.yml` | reusable workflow | each library consumer's `bump-library.yml` |
+| `.github/workflows/dependabot-auto-merge.yml` | reusable workflow | this repository's `auto-merge.yml` |
+| `ci-result/` | composite action | the last job of this repository's `ci.yml` |
+| `lint-workflows/` | composite action | this repository's `ci.yml` |
 | `get-and-set-new-version/` | composite action (legacy) | spring-hierarchy, until it moves to `library-release.yml` |
 
 ## Referencing a reusable workflow
@@ -249,16 +252,65 @@ jobs:
 - spring-common: `accepted: es.bulkynaden:common` and `library: true`.
 - spring-events: `accepted: es.bulkynaden.spring:common` and `library: true`.
 
+## `ci-result`
+
+The last job of a CI workflow, the one a repository requires before a merge, judges the jobs before it: it fails when one of them failed or was cancelled, and a job that did not run (skipped by its `if:`) counts as passed. The job runs always and needs every job it judges; a job that it does not need is not judged.
+
+```yaml
+  ci:
+    if: always()
+    needs:
+      - lint
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: blkndn/composite/ci-result@<full SHA of the composite tag>
+        with:
+          needs: ${{ toJSON(needs) }}
+```
+
+Input: `needs` (**required**), the `needs` context of the calling job as JSON. An input that is not that JSON, or that names no job, fails the job.
+
+## `lint-workflows`
+
+Lints every workflow of the checked-out repository with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck). It takes no input and needs the repository checked out. Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
+
+```yaml
+      - uses: actions/checkout@<full SHA of the action's tag>
+        with:
+          persist-credentials: false
+      - uses: blkndn/composite/lint-workflows@<full SHA of the composite tag>
+```
+
+## `dependabot-auto-merge.yml`
+
+Enables auto-merge, with a merge commit, on a pull request that Dependabot opened and whose update is minor or patch. It does nothing on any other pull request, or when the run was not started by Dependabot. The caller runs on `pull_request` and grants the job `contents: write` and `pull-requests: write`; the repository needs **Settings → General → Allow auto-merge**.
+
+```yaml
+jobs:
+  auto-merge:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: blkndn/composite/.github/workflows/dependabot-auto-merge.yml@<full SHA of the composite tag>
+```
+
 ## This repository's CI
 
 Changes follow the workspace flow: task branch → `integration` → `dev` → `main`.
 
-- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint 1.7.12 (its Docker image, pinned by digest, which bundles shellcheck), then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. When the merge was made and the start failed, a re-run finds nothing to merge and starts nothing: if the head of `main` has no `vX.Y.Z` tag, start the release by hand (`gh workflow run release.yml --repo blkndn/composite --ref main`). Dependabot does not see that digest: update it by hand (`docker buildx imagetools inspect rhysd/actionlint:<version>` gives the index digest).
-- `release.yml`: started on `main` by `merge-to-main.yml`, by hand, or by a push to `main` made by a person, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing.
-- `auto-merge.yml`: enables auto-merge on Dependabot's minor and patch updates of the workflows into `integration`. It needs **Settings → General → Allow auto-merge** enabled in this repository.
+- `ci.yml`: on every pull request and on every entry of a merge queue, `lint` lints the workflows with `lint-workflows`, and the last job, `ci`, judges the jobs before it with `ci-result`. `pilot` (see "The merge queue pilot") runs only for pull requests into `main` or a `pending/…` branch and in the queue; elsewhere it is skipped, which `ci` counts as passed.
+- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint, then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. When the merge was made and the start failed, a re-run finds nothing to merge and starts nothing: if the head of `main` has no `vX.Y.Z` tag, start the release by hand (`gh workflow run release.yml --repo blkndn/composite --ref main`).
+- `release.yml`: started on `main` by `merge-to-main.yml`, by hand, or by a push to `main` that `merge-to-main.yml` did not make, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing. A push that changes only the pilot's files (`pilot/`, `.github/pilot-guard.txt`) starts no release.
+- `auto-merge.yml`: calls `dependabot-auto-merge.yml` for Dependabot's updates of the workflows into `integration`.
 - `dependabot.yml`: daily `github-actions` updates into `integration`.
+- `CODEOWNERS`: the workflows, the actions and the file itself belong to the repository's owner.
 
 Every third-party action is pinned to a full commit SHA, followed by its version tag.
+
+### The merge queue pilot
+
+Temporary. `pilot-checks.yml`, which `ci.yml` calls, `pilot-tools.yml`, the folder `pilot/` and `.github/pilot-guard.txt` exist to try this repository's merge queue with throwaway pull requests, and go away when the pilot ends. `pilot/README.md` says what each file under `pilot/` makes a run do. `pilot-tools.yml` is started by hand and tries, with the workflow's own token, to open a pull request, read a pull request's reviews, create or delete a `pilot/…`, `pending/pilot-…` or `candidate/…` branch, name the environment `pilot-confirmation` from `main`, and list that environment's deployment records.
 
 ## `get-and-set-new-version` (legacy)
 
