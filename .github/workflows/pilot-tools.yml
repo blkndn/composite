@@ -1,0 +1,172 @@
+name: Pilot tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to try with the workflow's own token
+        required: true
+        type: choice
+        options:
+          - open-pull-request
+          - read-reviews
+          - create-branch
+          - delete-branch
+          - deploy
+          - list-deployments
+      branch:
+        description: Branch to create, to delete or to open the pull request from (pilot/…, pending/pilot-… or candidate/…)
+        required: false
+        type: string
+        default: ''
+      base:
+        description: Branch the new branch starts from and the pull request targets (main, pilot/…, pending/pilot-… or candidate/…)
+        required: false
+        type: string
+        default: main
+      pull-request:
+        description: Number of the pull request whose reviews are read
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: Open the pull request as a draft
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  open-pull-request:
+    if: inputs.action == 'open-pull-request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Create the branch with one file and open its pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          BASE: ${{ inputs.base }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]] || ! { [ "$BASE" = main ] || [[ "$BASE" =~ $name ]]; }; then
+            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base main or one of those"
+            exit 1
+          fi
+          base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE" --jq .object.sha)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$base_sha" --silent
+          echo "Created $BRANCH at $base_sha." | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/pilot/opened/$GITHUB_RUN_ID.txt" \
+            -f message="Add a pilot file from a workflow run" \
+            -f content="$(printf '%s\n' "$GITHUB_RUN_ID" | base64)" \
+            -f branch="$BRANCH" --silent
+          arguments=()
+          if [ "$DRAFT" = true ]; then
+            arguments+=(--draft)
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$BRANCH" \
+            --title "Pilot: a pull request opened by a workflow" \
+            --body "Opened by run $GITHUB_RUN_ID with the workflow's own token. Throwaway." \
+            "${arguments[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  read-reviews:
+    if: inputs.action == 'read-reviews'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Read the pull request and its reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ inputs.pull-request }}
+        run: |
+          if ! [[ "$PULL_REQUEST" =~ ^[0-9]+$ ]]; then
+            echo "::error::The pull request must be a number"
+            exit 1
+          fi
+          {
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST" \
+              --jq '"- pull request \(.number): state \(.state), draft \(.draft), merged \(.merged), author \(.user.login), head \(.head.sha)"'
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/reviews" \
+              --jq '.[] | "- review by \(.user.login): \(.state) on \(.commit_id) at \(.submitted_at)"'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  create-branch:
+    if: inputs.action == 'create-branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+          BASE: ${{ inputs.base }}
+        run: |
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]] || ! { [ "$BASE" = main ] || [[ "$BASE" =~ $name ]]; }; then
+            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base main or one of those"
+            exit 1
+          fi
+          base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE" --jq .object.sha)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$base_sha" --silent
+          echo "Created $BRANCH at $base_sha." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  delete-branch:
+    if: inputs.action == 'delete-branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]]; then
+            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…"
+            exit 1
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" --silent
+          echo "Deleted $BRANCH." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    if: inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    environment: pilot-confirmation
+    steps:
+      - name: Record the delivery
+        run: echo "Delivered $GITHUB_SHA from $GITHUB_REF." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  list-deployments:
+    if: inputs.action == 'list-deployments'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      deployments: read
+    steps:
+      - name: List the deployment records of the pilot environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/deployments?environment=pilot-confirmation" \
+            --jq '.[] | "\(.id) \(.created_at) \(.ref) \(.sha) \(.task) \(.creator.login)"' > deployments.txt
+          while read -r id created ref sha task creator; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" --jq '.[0].state // "none"')
+            echo "- $created: ref \`$ref\`, commit \`$sha\`, task \`$task\`, by $creator, last state $state"
+          done < deployments.txt | tee -a "$GITHUB_STEP_SUMMARY"

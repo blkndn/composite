@@ -1,0 +1,8 @@
+name: Lint workflows
+description: Lints every workflow of the checked-out repository with actionlint, from its Docker image pinned by digest, which bundles shellcheck.
+runs:
+  using: composite
+  steps:
+    - name: Lint the workflows
+      shell: bash
+      run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
