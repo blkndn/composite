@@ -297,13 +297,13 @@ jobs:
 
 ## This repository's CI
 
-Changes follow the workspace flow: task branch → `integration` → `dev` → `main`.
+`main` is the only long-lived branch. A change is a task branch created from `main` and a pull request into `main`, which the merge queue merges with a merge commit once the entry's `ci` is green; a pull request that changes a file of `CODEOWNERS` also needs its owner's review. `dev` and `integration` are frozen: nothing is merged into them any more.
 
-- `ci.yml`: on every pull request and on every entry of a merge queue, `lint` lints the workflows with `lint-workflows`, and the last job, `ci`, judges the jobs before it with `ci-result`. `pilot` (see "The merge queue pilot") runs only for pull requests into `main` or a `pending/…` branch and in the queue; elsewhere it is skipped, which `ci` counts as passed.
-- `merge-to-main.yml`: on a push to `dev`, lints every workflow with actionlint, then merges `dev` into `main` with the workflow's own token (`contents: write`) and, when the merge made a commit, starts `release.yml` on `main` (`actions: write`): a push made with that token starts no workflow. When the merge was made and the start failed, a re-run finds nothing to merge and starts nothing: if the head of `main` has no `vX.Y.Z` tag, start the release by hand (`gh workflow run release.yml --repo blkndn/composite --ref main`).
-- `release.yml`: started on `main` by `merge-to-main.yml`, by hand, or by a push to `main` that `merge-to-main.yml` did not make, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing. A push that changes only the pilot's files (`pilot/`, `.github/pilot-guard.txt`) starts no release.
-- `auto-merge.yml`: calls `dependabot-auto-merge.yml` for Dependabot's updates of the workflows into `integration`.
-- `dependabot.yml`: daily `github-actions` updates into `integration`.
+- `ci.yml`: on every pull request and on every entry of the merge queue, `lint` lints the workflows with `lint-workflows`, and the last job, `ci`, judges the jobs before it with `ci-result`. It takes both actions from a release of this repository, pinned to its commit, never from the branch under test: a pull request cannot change the jobs that judge it. `pilot` (see "The merge queue pilot") runs only for pull requests into `main` or a `pending/…` branch and in the queue; elsewhere it is skipped, which `ci` counts as passed.
+- `release.yml`: on every push to `main`, which is every merge the queue makes, or started by hand on `main`, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing. A push that changes only the pilot's files (`pilot/`, `.github/pilot-guard.txt`) starts no release.
+- `merge-to-main.yml`: the old path, which merged `dev` into `main` on every push to `dev`. It has no trigger but a start by hand any more, and the rules of `main` refuse its merge.
+- `auto-merge.yml`: calls `dependabot-auto-merge.yml` for Dependabot's updates of the workflows into `main`.
+- `dependabot.yml`: daily `github-actions` updates into `main`.
 - `CODEOWNERS`: the workflows, the actions and the file itself belong to the repository's owner.
 
 Every third-party action is pinned to a full commit SHA, followed by its version tag.

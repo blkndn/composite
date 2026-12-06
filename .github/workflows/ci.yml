@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
 
       - name: Lint the workflows
-        uses: ./lint-workflows
+        uses: blkndn/composite/lint-workflows@f338363c1a464f5f1d5c35404f1ce08da6bd860f # v1.0.14
 
   pilot:
     if: github.event_name == 'merge_group' || github.base_ref == 'main' || startsWith(github.base_ref, 'pending/')
@@ -38,15 +38,9 @@ jobs:
       - pilot
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
+    permissions: {}
     steps:
-      - name: Check out the code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Judge the results of the jobs
-        uses: ./ci-result
+        uses: blkndn/composite/ci-result@f338363c1a464f5f1d5c35404f1ce08da6bd860f # v1.0.14
         with:
           needs: ${{ toJSON(needs) }}
