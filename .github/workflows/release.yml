@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'pilot/**'
+      - '.github/pilot-guard.txt'
   workflow_dispatch:
 
 permissions: {}
