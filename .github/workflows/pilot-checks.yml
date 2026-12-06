@@ -124,16 +124,3 @@ jobs:
     steps:
       - name: Record the confirmation
         run: echo "Confirmed for $GITHUB_SHA on $GITHUB_REF." | tee -a "$GITHUB_STEP_SUMMARY"
-
-  confirm-without-record:
-    needs: entry
-    if: needs.entry.outputs.confirm-without-record == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    environment:
-      name: pilot-confirmation
-      deployment: false
-    steps:
-      - name: Record the confirmation
-        run: echo "Confirmed for $GITHUB_SHA on $GITHUB_REF, without a deployment record." | tee -a "$GITHUB_STEP_SUMMARY"
