@@ -32,13 +32,19 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
       - name: Refuse a code owner's own change of a guard file from a branch that others can write
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PULL_REQUEST: ${{ github.event.pull_request.number }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           OWNER_PREFIX: owner/
         run: |
           if [ "$EVENT_NAME" = merge_group ]; then
@@ -50,24 +56,32 @@ jobs:
           else
             number=$PULL_REQUEST
           fi
+
+          read -r _ base merged more <<< "$(git rev-list --parents -n 1 HEAD)"
+          if [ -z "$merged" ] || [ -n "$more" ]; then
+            echo "::error::The commit under test, $GITHUB_SHA, is not the merge of one pull request into its base"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = merge_group ] && [ "$base" != "$QUEUE_BASE_SHA" ]; then
+            echo "::error::The commit under test, $GITHUB_SHA, is built on $base and the queue names the base $QUEUE_BASE_SHA"
+            exit 1
+          fi
+
           pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
           author=$(jq -r '.user.login' <<< "$pull")
           branch=$(jq -r '.head.ref' <<< "$pull")
           origin=$(jq -r '.head.repo.full_name // ""' <<< "$pull")
-          expected=$(jq -r '.changed_files' <<< "$pull")
-
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$RUNNER_TEMP/files"
-          listed=$(wc -l < "$RUNNER_TEMP/files")
-          if [ "$listed" -ne "$expected" ]; then
-            echo "::error::GitHub listed $listed of the $expected files of pull request #$number: this check cannot see them all"
+          tip=$(jq -r '.head.sha' <<< "$pull")
+          if [ "$merged" != "$tip" ]; then
+            echo "::error::Pull request #$number is at $tip, and the commit under test merges $merged"
             exit 1
           fi
 
-          if ! gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/.github/CODEOWNERS?ref=$BASE_SHA" > "$RUNNER_TEMP/owners"; then
-            echo "::error::.github/CODEOWNERS could not be read at the base commit $BASE_SHA"
+          if ! git show "$base:.github/CODEOWNERS" > "$RUNNER_TEMP/owners"; then
+            echo "::error::.github/CODEOWNERS could not be read at the base commit $base"
             exit 1
           fi
-          while read -r pattern owners; do
+          while read -r pattern owners || [ -n "$pattern" ]; do
             case "$pattern" in '' | '#'*) continue ;; esac
             if ! [[ "$pattern" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
               echo "::error::.github/CODEOWNERS has the pattern $pattern, which this check does not read: only paths from the root, without wildcards"
@@ -81,24 +95,22 @@ jobs:
             done
           done < "$RUNNER_TEMP/owners"
 
+          git diff --name-only --no-renames -z "$base" HEAD > "$RUNNER_TEMP/files"
           own=()
-          while IFS=$'\t' read -r name previous; do
-            for path in "$name" "$previous"; do
-              [ -n "$path" ] || continue
-              owners=''
-              while read -r pattern rest; do
-                case "$pattern" in '' | '#'*) continue ;; esac
-                prefix=${pattern#/}
-                prefix=${prefix%/}
-                if [ "$path" = "$prefix" ] || [[ "$path" == "$prefix"/* ]]; then
-                  owners=$rest
-                fi
-              done < "$RUNNER_TEMP/owners"
-              for owner in $owners; do
-                if [ "${owner,,}" = "@${author,,}" ]; then
-                  own+=("$path")
-                fi
-              done
+          while IFS= read -r -d '' path; do
+            owners=''
+            while read -r pattern rest || [ -n "$pattern" ]; do
+              case "$pattern" in '' | '#'*) continue ;; esac
+              prefix=${pattern#/}
+              prefix=${prefix%/}
+              if [ "$path" = "$prefix" ] || [[ "$path" == "$prefix"/* ]]; then
+                owners=$rest
+              fi
+            done < "$RUNNER_TEMP/owners"
+            for owner in $owners; do
+              if [ "${owner,,}" = "@${author,,}" ]; then
+                own+=("$path")
+              fi
             done
           done < "$RUNNER_TEMP/files"
 
@@ -109,10 +121,7 @@ jobs:
 
           reserved=false
           if [ "$origin" = "$GITHUB_REPOSITORY" ] && [[ "$branch" =~ ^"$OWNER_PREFIX"[A-Za-z0-9._/-]+$ ]]; then
-            rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$branch" --jq '[.[].type] | join(" ")')
-            case " $rules " in
-              *' creation '*' update '* | *' update '*' creation '*) reserved=true ;;
-            esac
+            reserved=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$branch" --jq '[.[].type] | (index("creation") != null) and (index("update") != null)')
           fi
           if [ "$reserved" != true ]; then
             echo "::error::Pull request #$number was opened by $author, who owns guard files it changes (${own[*]}): GitHub asks nobody to review it. It must come from a branch under $OWNER_PREFIX of this repository whose creation and update the rules reserve, and its branch is $branch. Open it again from such a branch, or have another account open it and approve its last commit."
