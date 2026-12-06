@@ -1,6 +1,6 @@
 # pilot
 
-Temporary. The throwaway pull requests that try this repository's merge queue add one file each under this folder, and `.github/workflows/pilot-checks.yml` reads them. Nothing here is used by a library or by a consumer, and the folder goes away with the pilot.
+Temporary. The throwaway pull requests that try this repository's merge queue add one file each under this folder, and the `pilot-…` jobs of `.github/workflows/ci.yml` read them. Nothing here is used by a library or by a consumer, and the folder goes away with the pilot.
 
 | A pull request that adds or changes… | Makes its run… |
 |---|---|
