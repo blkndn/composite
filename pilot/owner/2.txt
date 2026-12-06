@@ -1,0 +1,1 @@
+a harmless file on a pull request that the owner opens from an ordinary branch
