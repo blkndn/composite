@@ -1,9 +1,7 @@
 name: Merge to main
 
 on:
-  push:
-    branches:
-      - dev
+  workflow_dispatch:
 
 permissions: {}
 

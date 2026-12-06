@@ -3,10 +3,11 @@ updates:
   - package-ecosystem: github-actions
     open-pull-requests-limit: 10
     directory: /
-    target-branch: integration
     commit-message:
       prefix: chore
       prefix-development: chore
       include: scope
     schedule:
       interval: daily
+    ignore:
+      - dependency-name: 'blkndn/composite*'
