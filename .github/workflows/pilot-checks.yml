@@ -114,17 +114,6 @@ jobs:
           echo "Holding $GITHUB_SHA for $MINUTES minutes." | tee -a "$GITHUB_STEP_SUMMARY"
           sleep "$((MINUTES * 60))"
 
-  confirm:
-    needs: entry
-    if: needs.entry.outputs.confirm == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    environment: pilot-confirmation
-    steps:
-      - name: Record the confirmation
-        run: echo "Confirmed for $GITHUB_SHA on $GITHUB_REF." | tee -a "$GITHUB_STEP_SUMMARY"
-
   confirm-without-record:
     needs: entry
     if: needs.entry.outputs.confirm-without-record == 'true'
