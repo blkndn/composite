@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       base:
-        description: Branch the new branch starts from and the pull request targets
+        description: Branch the new branch starts from and the pull request targets (main, pilot/…, pending/pilot-… or candidate/…)
         required: false
         type: string
         default: main
@@ -57,8 +57,9 @@ jobs:
           BASE: ${{ inputs.base }}
           DRAFT: ${{ inputs.draft }}
         run: |
-          if ! [[ "$BRANCH" =~ ^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9._-]+$ ]] || ! [[ "$BASE" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base a branch name"
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]] || ! { [ "$BASE" = main ] || [[ "$BASE" =~ $name ]]; }; then
+            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base main or one of those"
             exit 1
           fi
           base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE" --jq .object.sha)
@@ -113,8 +114,9 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           BASE: ${{ inputs.base }}
         run: |
-          if ! [[ "$BRANCH" =~ ^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9._-]+$ ]] || ! [[ "$BASE" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base a branch name"
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]] || ! { [ "$BASE" = main ] || [[ "$BASE" =~ $name ]]; }; then
+            echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…, and the base main or one of those"
             exit 1
           fi
           base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE" --jq .object.sha)
@@ -133,7 +135,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ inputs.branch }}
         run: |
-          if ! [[ "$BRANCH" =~ ^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9._-]+$ ]]; then
+          name='^(pilot/|pending/pilot-|candidate/)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
+          if ! [[ "$BRANCH" =~ $name ]]; then
             echo "::error::The branch must be pilot/…, pending/pilot-… or candidate/…"
             exit 1
           fi
