@@ -353,8 +353,24 @@ The calling job must check out the code; in git mode the base commit must be in 
         with:
           directories: src/main/resources/db/migration
           versions: sequential
-          base: ${{ github.event.pull_request.base.sha }}
+          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
 ```
+
+`fetch-depth: 0` makes the base commit available on a pull request and on an entry of the merge queue; the `base` expression takes the pull request's base on one and the queue's base on the other, so the job works in a workflow that runs on both events.
+
+### Folders
+
+Each `directories` entry is normalised (`./db/migration/` is `db/migration`) and must be relative and without `..`, otherwise the check exits 2. A folder is read recursively, as Flyway reads its locations; versions and duplicates are judged per entry across its subfolders. A folder that exists in neither snapshot fails (a typo must not pass), exit 2 even with `classify-only`; one that exists only at the head, the first migration of a repository, is fine.
+
+### Not detected
+
+The check reads statements, not their effect. It does not see:
+
+- SQL run through `EXECUTE` or `format(…)` inside a `DO` block or a function;
+- `MERGE`;
+- new constraints that restrict existing rows (`CHECK`, `PRIMARY KEY`, a unique index).
+
+Known false alarms, which a marker passes: an identity column added `NOT NULL`, a view dropped and recreated, `ALTER INDEX … RENAME`.
 
 ### Rules
 
@@ -366,13 +382,13 @@ Every violation is reported with a `::error::` line naming the file and the rule
 | `duplicate-version` | two versioned migrations of a folder have one version at the head |
 | `version-not-above-base` | `sequential`: a new migration's version is not greater than the highest version of the base in its folder |
 | `version-not-a-timestamp` | `timestamp`: a new migration's version is not exactly 14 digits forming a valid `yyyyMMddHHmmss` (it may sort below the base's versions) |
-| `blocks-a-delete` | a new migration creates a table, or adds a column or constraint to a table it creates, with `REFERENCES` another table that it does not create and neither `ON DELETE CASCADE` nor `ON DELETE SET NULL` |
+| `blocks-a-delete` | a new migration creates a table, or adds a column or constraint (`ALTER TABLE … ADD`) to any table, with `REFERENCES` another table that it does not create and neither `ON DELETE CASCADE` nor `ON DELETE SET NULL` |
 | `contracting-without-marker` | a new contracting migration has no line in the markers file (a marker is only required for a new migration: one that is not new, or is additive, is never judged against it) |
 | `stale-marker` | a markers line names a file that does not exist at the head; a line for an existing file is accepted whatever its class |
 | `invalid-marker` | a markers line is not `<path> <release>` with a release like `v1.2.3` |
 | `unknown-release` | in git mode, a marker's release is not an existing tag |
 
-A new migration is *contracting* when one of its statements drops a table, column, schema, view, type or sequence; renames anything (`ALTER ... RENAME ...`); changes a column's type; sets `NOT NULL` on a column; adds a `NOT NULL` column without a `DEFAULT`; rewrites data (`UPDATE`, `DELETE FROM`, `TRUNCATE`); drops a function, procedure, policy or trigger, unless the same migration creates an object of the same kind and name (and, for a policy or trigger, table) in a later statement, which is a replacement (`create or replace function` never contracts); or drops anything with `CASCADE`, even when the object is recreated, because it removes dependants that the migration does not name. Otherwise it is *additive*. A statement on a table that the same migration creates, including a policy or trigger of such a table, is additive. SQL is read case-insensitively; comments and single-quoted literals trigger nothing; the bodies of dollar-quoted strings are read as SQL, because a `DO` block or a function executes them.
+A new migration is *contracting* when one of its statements drops a table, column, schema, view, type or sequence; renames anything (`ALTER ... RENAME ...`); changes a column's type; sets `NOT NULL` on a column; adds a `NOT NULL` column without a `DEFAULT`; rewrites data (`UPDATE`, `DELETE FROM`, `TRUNCATE`); drops a function, procedure, policy or trigger, unless the same migration creates an object of the same kind and name (and, for a policy or trigger, table) in a later statement, which is a replacement (`create or replace function` never contracts); drops a domain or an extension; moves an object with `ALTER … SET SCHEMA`; drops a type's attribute; or drops anything with `CASCADE`, even when the object is recreated, because it removes dependants that the migration does not name. Otherwise it is *additive*. A statement on a table that the same migration creates (`CREATE TABLE IF NOT EXISTS` does not count: the table may already exist), including a policy or trigger of such a table, is additive. SQL is read case-insensitively; comments and single-quoted literals trigger nothing; the bodies of dollar-quoted strings are read as SQL, because a `DO` block or a function executes them.
 
 ### Markers file
 
@@ -412,9 +428,9 @@ Uploads a Maven repository that is already built and staged on disk, as Gradle's
 ```
 
 1. **It refuses a stray file before sending anything.** For each artifact, the version folder `<group path>/<artifact>/<version>/` must exist and hold files, and the artifact-level `maven-metadata.xml` must exist. Any other file under `directory` (another version, an artifact that is not listed, a subfolder, a checksum file without its file) fails the run, naming each one.
-2. **It reads every file from the registry before the first upload.** Present with the same content: skipped, "already there" (a checksum file is compared by its value, whatever its case or trailing text). Present with another content: the run fails and nothing is sent; no file of a version is ever written over. Absent (HTTP 404): uploaded with `PUT`. Any other answer fails the run; a 5xx answer or a connection error is tried four times in all.
+2. **It reads every file from the registry before the first upload.** Present with the same content: skipped, "already there" (a checksum file is compared by its value, whatever its case or trailing text). Present with another content: the run fails and nothing is sent; no file of a version is ever written over. Absent (HTTP 404): uploaded with `PUT`. Any other answer fails the run; a 5xx answer or a connection error (also a connection dropped mid-answer) is tried four times in all.
 3. **It uploads artifact by artifact, in the order of `artifacts`.** Inside an artifact: every file that is neither `.pom` nor `.module`, each followed by its checksum files, then the `.module`, then the `.pom`, so that a version whose POM the registry holds is complete; then the artifact-level `maven-metadata.xml`. List a BOM last.
-4. **`maven-metadata.xml` is merged, not copied.** When the registry holds one, the version is added to its `<versions>` (never twice), `<latest>` and `<release>` become the highest version by the numbers of its dotted parts (`5.10.0` above `5.9.0`) and `<lastUpdated>` is refreshed; when it already lists the version with `<latest>` and `<release>` right, it is left alone. When the registry holds none, the staged one is used, and it must list the version. It is uploaded with freshly computed `.md5`, `.sha1`, `.sha256` and `.sha512`: these four files and `maven-metadata.xml` are the only ones written over. The run prints the list of versions after the merge.
+4. **`maven-metadata.xml` is merged, not copied.** When the registry holds one, the version is added to its `<versions>` (never twice), `<latest>` and `<release>` become the highest version by the numbers of its dotted parts (`5.10.0` above `5.9.0`) and `<lastUpdated>` is refreshed; when it already lists the version with `<latest>` and `<release>` right, it is left alone, and each of its four checksum files that the registry lacks or that does not match it is uploaded, replacing the registry's, which repairs an earlier run that stopped among them. When the registry holds none, the staged one is used, and it must list the version. It is uploaded with freshly computed `.md5`, `.sha1`, `.sha256` and `.sha512`: these four files and `maven-metadata.xml` are the only ones written over. The run prints the list of versions after the merge.
 5. **A dry run** reads the registry the same way and sends no `PUT`, and it still fails on what would fail a real run (a file with another content, a stray file).
 
 It ends with a Markdown table, on standard output and in the run summary: each file, its SHA-256 and "uploaded", "already there" or "would upload" (or "not sent" and "different in the registry" when the run fails).

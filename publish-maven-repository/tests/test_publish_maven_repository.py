@@ -2,6 +2,7 @@
 
 import datetime
 import hashlib
+import http.client
 import os
 import shutil
 import tempfile
@@ -274,6 +275,56 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn(path, self.fake.puts())
         self.assertIn([path, hashlib.sha256(existing).hexdigest(), "already there"], report.rows)
 
+    def test_a_rerun_repairs_the_checksum_files_of_the_metadata_after_a_failed_upload(self):
+        self.layout.artifact("core")
+        path = "org/example/core/maven-metadata.xml"
+        old = metadata("core", ["5.9.0"])
+        self.fake.files[self.url(path)] = old
+        for algorithm in ("sha1", "sha256", "sha512"):
+            self.fake.files[self.url(f"{path}.{algorithm}")] = hashlib.new(algorithm, old).hexdigest().encode()
+        self.fake.failures[("PUT", self.url(path + ".md5"))] = [400]
+
+        with self.assertRaisesRegex(subject.PublishError, "HTTP 400"):
+            self.publish(["core"])
+        self.assertNotIn(self.url(path + ".md5"), self.fake.files)
+        self.assertEqual(hashlib.sha1(old).hexdigest().encode(), self.fake.files[self.url(path + ".sha1")])
+        self.fake.calls.clear()
+
+        self.publish(["core"])
+
+        current = self.fake.files[self.url(path)]
+        self.assertEqual(("5.10.0", "5.10.0", ["5.9.0", "5.10.0"], "20260102030405"), parse(current))
+        self.assertNotIn(path, self.fake.puts())
+        for algorithm in subject.CHECKSUMS:
+            self.assertEqual(
+                hashlib.new(algorithm, current).hexdigest().encode(),
+                self.fake.files[self.url(f"{path}.{algorithm}")],
+            )
+
+    def test_checksum_files_the_registry_lacks_for_its_metadata_are_uploaded_once(self):
+        self.layout.artifact("core")
+        path = "org/example/core/maven-metadata.xml"
+        existing = metadata("core", ["5.9.0", "5.10.0"])
+        self.fake.files[self.url(path)] = existing
+        expected = [f"{path}.{algorithm}" for algorithm in subject.CHECKSUMS]
+
+        report = self.publish(["core"], dry_run=True)
+        self.assertEqual([], self.fake.puts())
+        self.assertEqual(["would upload"] * 4, [row[2] for row in report.rows if row[0] in expected])
+
+        self.publish(["core"])
+        self.assertEqual(expected, [put for put in self.fake.puts() if put.startswith(path)])
+        for algorithm in subject.CHECKSUMS:
+            self.assertEqual(
+                hashlib.new(algorithm, existing).hexdigest().encode(),
+                self.fake.files[self.url(f"{path}.{algorithm}")],
+            )
+        self.fake.calls.clear()
+
+        report = self.publish(["core"])
+        self.assertEqual([], self.fake.puts())
+        self.assertEqual(["already there"] * 4, [row[2] for row in report.rows if row[0] in expected])
+
     def test_metadata_without_versioning_or_with_a_namespace_is_merged(self):
         bare = b'<?xml version="1.0"?><metadata><groupId>org.example</groupId><artifactId>core</artifactId></metadata>'
         merged, _ = subject.merge_metadata(bare, "1.0.0", NOW)
@@ -339,6 +390,18 @@ class RegistryTest(unittest.TestCase):
 
         with self.assertRaisesRegex(subject.PublishError, "failed 4 times, last with HTTP 500"):
             self.registry.write("a/b.pom", b"pom")
+
+    def test_a_dropped_connection_reported_by_http_client_is_retried_then_fails_clearly(self):
+        def dropping(method, url, body=None):
+            self.fake.calls.append((method, url))
+            raise http.client.BadStatusLine("")
+
+        registry = subject.Registry(REGISTRY, dropping, sleep=self.sleeps.append)
+
+        with self.assertRaisesRegex(subject.PublishError, r"failed 4 times, last with connection error \(BadStatusLine\)"):
+            registry.read("a/b.pom")
+
+        self.assertEqual(4, len(self.fake.calls))
 
     def test_a_client_error_fails_at_once(self):
         url = f"{REGISTRY}/a/b.pom"
@@ -414,6 +477,22 @@ class RunTest(unittest.TestCase):
         message = "\n".join(self.lines)
         for problem in ("registry must be an https URL", "dry-run must be true or false", "more than once", "token is empty"):
             self.assertIn(problem, message)
+
+    def test_the_transport_raises_an_incomplete_read_as_a_connection_error(self):
+        transport = subject.UrllibTransport("someone", TOKEN)
+
+        def opener(request, timeout):
+            raise http.client.IncompleteRead(b"partial", 10)
+
+        original = subject.urllib.request.urlopen
+        subject.urllib.request.urlopen = opener
+        try:
+            with self.assertRaises(ConnectionError) as raised:
+                transport("GET", REGISTRY + "/a.pom")
+        finally:
+            subject.urllib.request.urlopen = original
+
+        self.assertEqual("IncompleteRead", str(raised.exception))
 
     def test_the_transport_sends_the_credentials_only_to_the_requested_host(self):
         transport = subject.UrllibTransport("someone", TOKEN)

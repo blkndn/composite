@@ -151,6 +151,42 @@ class FixtureCases(unittest.TestCase):
         self.assertIn("file=b/V4__y.sql", result.stdout)
         self.assertNotIn("file=a/", result.stdout)
 
+    def test_reference_added_to_an_existing_table_without_on_delete_is_refused(self):
+        self.assertRefused(fixture("alter-blocks-a-delete"), "blocks-a-delete")
+
+    def test_reference_added_to_an_existing_table_with_on_delete_cascade_is_accepted(self):
+        self.assertAccepted(fixture("alter-references-ok"))
+
+    def test_subfolders_are_read_and_versions_are_judged_across_them(self):
+        result = fixture("subfolders")
+        self.assertRefused(result, "applied-migration-changed", "duplicate-version", "version-not-above-base")
+        self.assertIn("file=db/migration/old/V1__init.sql", result.stdout)
+        self.assertIn("file=db/migration/new/V2__a.sql", result.stdout)
+        self.assertIn("file=db/migration/new/V3__b.sql", result.stdout)
+
+    def test_folder_that_exists_in_neither_snapshot_fails(self):
+        result = fixture("additive-ok", folders=("db/migrations",))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("db/migrations", result.stderr)
+        self.assertEqual(fixture("additive-ok", folders=("db/migrations",), extra=["--classify-only"]).returncode, 2)
+
+    def test_folder_that_exists_only_at_the_head_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            os.makedirs(os.path.join(temp, "base"))
+            os.makedirs(os.path.join(temp, "head", FOLDER))
+            with open(os.path.join(temp, "head", FOLDER, "V1__init.sql"), "w") as handle:
+                handle.write("create table t (id int);\n")
+            result = run(["--directory", FOLDER, "--versions", "sequential",
+                          "--base-directory", os.path.join(temp, "base"),
+                          "--head-directory", os.path.join(temp, "head")])
+        self.assertAccepted(result)
+        self.assertIn("| `db/migration/V1__init.sql` | additive | - | - |", result.stdout)
+
+    def test_folders_that_leave_the_repository_are_refused(self):
+        for folder in ("/db/migration", "../db/migration", "db/../../x", "."):
+            with self.subTest(folder=folder):
+                self.assertEqual(fixture("additive-ok", folders=(folder,)).returncode, 2)
+
     def test_classify_only_reports_and_exits_zero(self):
         result = fixture("edits-applied", extra=["--classify-only"])
         self.assertEqual(result.returncode, 0)
@@ -247,6 +283,11 @@ class Classification(unittest.TestCase):
         "create table t (a int); create policy p on t using (true); drop policy p on t",
         "create table t (a int); create trigger g after insert on t for each row execute function f(); drop trigger g on t cascade",
         "create table t (a int, b int references u (id) on delete cascade)",
+        "alter table t add constraint k foreign key (a) references u (id) on delete cascade",
+        "alter table t drop constraint k, add constraint k foreign key (a) references u (id) on delete cascade",
+        "alter table t drop constraint k, add constraint k foreign key (a) references u (id) on update cascade",
+        "create table if not exists t (id int)",
+        "comment on table t is $$Owner's table$$",
         "create index i on t (c)",
         "create table t (a int references u (id) on update cascade on delete cascade)",
         "create trigger g before update or delete on t for each row execute function f()",
@@ -274,12 +315,44 @@ class Classification(unittest.TestCase):
         self.assertEqual(check_migrations.classify_sql(sql)["class"], "additive")
 
     def test_reason_of_a_cascade_names_the_dropped_object(self):
-        result = check_migrations.classify_sql("drop function if exists rls_deleting(text, uuid) cascade;")
-        self.assertEqual(result["reasons"], ["drop function rls_deleting ... cascade"])
+        result = check_migrations.classify_sql("drop function if exists audit_row(text, uuid) cascade;")
+        self.assertEqual(result["reasons"], ["drop function audit_row ... cascade"])
 
     def test_replaced_policy_is_not_a_reason_but_the_rest_of_the_migration_is(self):
         sql = "drop policy p on t; create policy p on t using (true); delete from t;"
         self.assertEqual(check_migrations.classify_sql(sql)["reasons"], ["delete from t"])
+
+    def test_apostrophe_in_a_dollar_quoted_text_does_not_hide_what_follows(self):
+        for sql in (
+            "comment on table t is $$Owner's table$$; alter table t drop column name;",
+            "select $tag$ ' $tag$; drop table u;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
+
+    def test_table_created_if_not_exists_is_not_exempt(self):
+        sql = "create table if not exists t (id int); alter table t drop column name;"
+        self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
+
+    def test_references_added_to_an_existing_table_block_a_delete(self):
+        for sql, expected in (
+            ("alter table s add constraint k foreign key (a) references u (id)", ["u"]),
+            ("alter table s add column a bigint references u (id)", ["u"]),
+            ("alter table s add column a bigint references u (id) on delete set null", []),
+            ("alter table s add constraint k foreign key (a) references u (id) on delete cascade", []),
+            ("create table u (id int); alter table s add column a bigint references u (id)", []),
+            ("create table if not exists t (a int references t (id))", []),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(check_migrations.classify_sql(sql)["blocks"], expected)
+
+    def test_removals_that_are_one_statement(self):
+        for sql in (
+            "drop domain d", "drop extension e", "alter table t set schema other",
+            "alter type ty drop attribute a",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
 
     def test_other_table_is_not_exempt(self):
         sql = "create table t (a int); alter table u drop column a;"
@@ -341,6 +414,15 @@ class GitMode(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("| contracting | drop column customers.id | v1.0.0 |", result.stdout)
+
+    def test_folder_written_with_a_leading_dot_is_still_matched(self):
+        self.write(FOLDER + "/V1__init.sql", "create table customers (id bigint);\n")
+        for folder in ("./" + FOLDER, FOLDER + "/", "db//migration"):
+            with self.subTest(folder=folder):
+                result = run(["--directory", folder, "--versions", "sequential", "--base", self.base],
+                             cwd=self.root, env=self.env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("title=applied-migration-changed::", result.stdout)
 
     def test_marker_with_an_unknown_tag_is_refused(self):
         self.write(FOLDER + "/V2__drop.sql", "alter table customers drop column id;\n")

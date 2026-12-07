@@ -10,8 +10,8 @@ Rules, each reported with a GitHub ::error:: line and a line of the summary:
   duplicate-version           two versioned migrations of a folder have one version at the head
   version-not-above-base      sequential: a new version is not above the highest of the base
   version-not-a-timestamp     timestamp: a new version is not a valid yyyyMMddHHmmss
-  blocks-a-delete             a table the migration creates references another table without
-                              ON DELETE CASCADE or ON DELETE SET NULL
+  blocks-a-delete             a table the migration creates, or a column or constraint it adds to any
+                              table, references another table without ON DELETE CASCADE or SET NULL
   contracting-without-marker  a new contracting migration has no line in the markers file
   stale-marker                a markers line names a file that does not exist at the head
   invalid-marker              a markers line is not "<path> <release>" with a release like v1.2.3
@@ -25,6 +25,9 @@ Usage:
 Git mode (--base): the base is read from the commit with git ls-tree and git show,
 the head from the working tree; paths are relative to the current directory, the
 repository root. Directory mode: two trees that each contain the --directory paths.
+Every folder is normalised and must be relative and without ..; its migrations are
+read recursively, as Flyway does, and versions and duplicates are judged per folder
+across its subfolders. A folder that exists in neither snapshot is an error (exit 2).
 The markers file (default .contracting-migrations) is read from the head.
 --classify-only reports the classes and exits 0 whatever it finds; with the base
 4b825dc642cb6eb9a060e54bf8d69288fbee4904 (Git's empty tree) it classifies every
@@ -32,7 +35,7 @@ migration of a repository.
 
 The table of the new migrations goes to standard output and, when set, to
 $GITHUB_STEP_SUMMARY; the JSON of it goes to --report and, when set, to the
-output "report" of $GITHUB_OUTPUT. Exit code: 0 clean, 1 a violation.
+output "report" of $GITHUB_OUTPUT. Exit code: 0 clean, 1 a violation, 2 a wrong command line or a folder that does not exist.
 
 Tests: python3 -m unittest discover -s check-migrations/tests -t check-migrations
 """
@@ -52,13 +55,13 @@ DOLLAR = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 IDENT = r"\w+(?:\.\w+)*"
 CREATE_TABLE = re.compile(
     r"\bcreate\s+(?:(?:global\s+|local\s+)?(?:temp|temporary)\s+|unlogged\s+)?table\s+"
-    r"(?:if\s+not\s+exists\s+)?(" + IDENT + r")"
+    r"(if\s+not\s+exists\s+)?(" + IDENT + r")"
 )
 ALTER_TABLE = re.compile(
     r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(" + IDENT + r")(?:\s*\*)?\s*(.*)$"
 )
 DROP_OBJECT = re.compile(
-    r"\bdrop\s+(?:materialized\s+)?(table|schema|view|type|sequence)\s+(?:if\s+exists\s+)?(.*)$"
+    r"\bdrop\s+(?:materialized\s+)?(table|schema|view|type|sequence|domain|extension)\s+(?:if\s+exists\s+)?(.*)$"
 )
 ALTER_TYPE = re.compile(r"^alter\s+(?:column\s+)?" + IDENT + r"\s+(?:set\s+data\s+)?type\b")
 SET_NOT_NULL = re.compile(r"^alter\s+(?:column\s+)?" + IDENT + r"\s+set\s+not\s+null\b")
@@ -114,7 +117,11 @@ def clean(sql):
         elif c == "'":
             escaped = i > 0 and sql[i - 1] in "eE" and (i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
             j = i + 1
+            closer = "$" + tags[-1] + "$" if tags else None
             while j < n:
+                if closer and sql.startswith(closer, j):
+                    j -= 1
+                    break
                 if sql[j] == "'" and sql[j + 1 : j + 2] == "'":
                     j += 2
                 elif escaped and sql[j] == "\\":
@@ -213,7 +220,8 @@ def created_tables(stmts):
     found = set()
     for st in stmts:
         for m in CREATE_TABLE.finditer(st):
-            found.add(last(m.group(1)))
+            if not m.group(1):
+                found.add(last(m.group(2)))
     return found
 
 
@@ -252,6 +260,10 @@ def statement_reasons(st, created, later=()):
             added = ADD_COLUMN.match(action)
             if added and re.search(r"\bnot\s+null\b", added.group(2)) and not re.search(r"\bdefault\b", added.group(2)):
                 contracting("add a not null column without default to " + alter_table, [alter_table])
+    if re.search(r"\balter\b.*\bset\s+schema\b", st):
+        contracting("set schema" + (" on " + alter_table if alter_table else ""), [alter_table] if alter_table else [])
+    if re.search(r"\balter\s+type\b.*\bdrop\s+attribute\b", st):
+        contracting("drop attribute", [])
     if re.search(r"\balter\b.*\brename\b", st):
         contracting("rename" + (" on " + alter_table if alter_table else ""), [alter_table] if alter_table else [])
     for m in DROP_OBJECT.finditer(st):
@@ -294,23 +306,26 @@ def statement_reasons(st, created, later=()):
 
 
 def blocking_references(st, created):
-    scope = None
+    scopes = []
+    own = set(created)
     create = CREATE_TABLE.search(st)
     if create:
-        scope = st[create.end() :]
+        own.add(last(create.group(2)))
+        scopes.append(st[create.end() :])
     else:
         alter = ALTER_TABLE.search(st)
-        if alter and last(alter.group(1)) in created:
-            scope = alter.group(2)
-    if scope is None:
-        return []
+        if alter:
+            for action in top_level_split(alter.group(2)):
+                if re.match(r"add\b", action):
+                    scopes.append(action)
     blocked = []
-    for m in REFERENCES.finditer(scope):
-        target = m.group(1)
-        if last(target) in created:
-            continue
-        if not ON_DELETE_SAFE.search(reference_tail(scope, m.end())):
-            blocked.append(target)
+    for scope in scopes:
+        for m in REFERENCES.finditer(scope):
+            target = m.group(1)
+            if last(target) in own:
+                continue
+            if not ON_DELETE_SAFE.search(reference_tail(scope, m.end())):
+                blocked.append(target)
     return blocked
 
 
@@ -362,26 +377,29 @@ def snapshot_git(commit, directory):
         if not raw:
             continue
         path = raw.decode("utf-8")
-        if os.path.dirname(path) != directory:
+        if not path.startswith(directory + "/"):
             continue
         shown = git("show", commit + ":" + path)
         if shown.returncode != 0:
             raise SystemExit("git show failed for " + path + ": " + shown.stderr.decode("utf-8", "replace"))
         files[path] = shown.stdout
-    return files
+    return files, bool(files)
 
 
 def snapshot_tree(root, directory):
     files = {}
     folder = os.path.join(root, directory)
     if not os.path.isdir(folder):
-        return files
-    for name in sorted(os.listdir(folder)):
-        full = os.path.join(folder, name)
-        if os.path.isfile(full):
-            with open(full, "rb") as handle:
-                files[directory + "/" + name] = handle.read()
-    return files
+        return files, False
+    for current, subfolders, names in os.walk(folder):
+        subfolders.sort()
+        for name in sorted(names):
+            full = os.path.join(current, name)
+            if os.path.isfile(full):
+                relative = os.path.relpath(full, root).replace(os.sep, "/")
+                with open(full, "rb") as handle:
+                    files[relative] = handle.read()
+    return files, True
 
 
 def versioned(files):
@@ -431,12 +449,13 @@ def judge(args):
     base_root = args.base_directory
 
     for directory in args.directory:
-        directory = directory.rstrip("/")
         if git_mode:
-            base_files = snapshot_git(args.base, directory)
+            base_files, base_exists = snapshot_git(args.base, directory)
         else:
-            base_files = snapshot_tree(base_root, directory)
-        head_files = snapshot_tree(head_root, directory)
+            base_files, base_exists = snapshot_tree(base_root, directory)
+        head_files, head_exists = snapshot_tree(head_root, directory)
+        if not base_exists and not head_exists:
+            raise SystemExit("::error::The folder " + directory + " exists neither in the base nor at the head")
         base_versioned = versioned(base_files)
         head_versioned = versioned(head_files)
 
@@ -516,7 +535,21 @@ def main(argv=None):
     if args.base is not None and (args.base_directory or args.head_directory):
         parser.error("--base excludes --base-directory and --head-directory")
 
-    rows, findings = judge(args)
+    folders = []
+    for directory in args.directory:
+        if os.path.isabs(directory) or ".." in directory.replace("\\", "/").split("/"):
+            parser.error("the folder " + directory + " must be relative and without ..")
+        normal = os.path.normpath(directory).replace(os.sep, "/")
+        if normal == ".":
+            parser.error("the folder " + directory + " names the repository root, not a migration folder")
+        folders.append(normal)
+    args.directory = folders
+
+    try:
+        rows, findings = judge(args)
+    except SystemExit as error:
+        print(error.code, file=sys.stderr)
+        return 2
 
     level = "warning" if args.classify_only else "error"
     for rule, path, message in findings.items:

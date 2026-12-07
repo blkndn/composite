@@ -11,7 +11,10 @@ it is uploaded with PUT. Inside an artifact the order is every file that is neit
 nor .module (each followed by its checksum files), then the .module, then the .pom, then
 the artifact-level maven-metadata.xml: the registry's own merged with the new version, or
 the staged one when the registry has none, with freshly computed checksum files. Only
-maven-metadata.xml and its checksum files are ever written over. A dry run reads the
+maven-metadata.xml and its checksum files are ever written over. When the registry's
+maven-metadata.xml already lists the version, it is left alone, and each of its four
+checksum files that is missing or does not match it is uploaded, replacing the registry's:
+this repairs an earlier run that stopped among them. A dry run reads the
 registry, fails on what would fail a real run and sends no PUT. A Markdown table of every
 file, its SHA-256 and its result goes to standard output and to $GITHUB_STEP_SUMMARY when
 it is set.
@@ -33,6 +36,7 @@ How to test, from the repository root (no network, a fake registry, temporary di
 import base64
 import datetime
 import hashlib
+import http.client
 import os
 import re
 import sys
@@ -70,25 +74,30 @@ class UrllibTransport:
     def __call__(self, method, url, body=None):
         """Return (status, body); raise OSError when the connection fails.
 
-        The credentials are an unredirected header, so a redirect to another host never
-        receives them.
+        A dropped connection that http.client reports as an HTTPException (IncompleteRead,
+        BadStatusLine) is raised as a ConnectionError, so that it is retried. The credentials
+        are an unredirected header, so a redirect to another host never receives them.
         """
         request = urllib.request.Request(url, data=body, method=method)
         request.add_unredirected_header("Authorization", self._authorization)
         if body is not None:
             request.add_header("Content-Type", "application/octet-stream")
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                return response.status, response.read()
-        except urllib.error.HTTPError as error:
-            return error.code, error.read()
+            try:
+                with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                return error.code, error.read()
+        except http.client.HTTPException as error:
+            raise ConnectionError(error.__class__.__name__) from None
 
 
 class Registry:
     """Reads and writes files of a Maven registry through an injected transport.
 
     The transport is a callable (method, url, body) -> (status, body) that raises OSError
-    when the connection fails. A 5xx answer or a connection error is retried.
+    or http.client.HTTPException when the connection fails. A 5xx answer or a connection
+    error is retried.
     """
 
     def __init__(self, base_url, transport, attempts=ATTEMPTS, sleep=time.sleep):
@@ -107,7 +116,7 @@ class Registry:
         for attempt in range(1, self._attempts + 1):
             try:
                 status, content = self._transport(method, url, body)
-            except OSError as error:
+            except (OSError, http.client.HTTPException) as error:
                 last = f"connection error ({error.__class__.__name__})"
             else:
                 if status < 500:
@@ -370,6 +379,13 @@ def publish(directory, group, version, artifacts, registry, dry_run, now, report
         out(f"Versions of {group}:{artifact_plan.artifact} after this release: {', '.join(versions)}")
         if content is None:
             report.add(path, sha256(remote), ALREADY_THERE)
+            for suffix, checksum in checksum_files(remote):
+                checksum_path = f"{path}.{suffix}"
+                held = registry.read(checksum_path)
+                if held is not None and same_content(checksum_path, checksum, held):
+                    report.add(checksum_path, sha256(checksum), ALREADY_THERE)
+                else:
+                    pending.append((checksum_path, checksum, report.add(checksum_path, sha256(checksum), first)))
             continue
         pending.append((path, content, report.add(path, sha256(content), first)))
         for suffix, checksum in checksum_files(content):
