@@ -396,7 +396,7 @@ jobs:
 
       - name: Set up the JDK and Gradle
         if: steps.decide.outputs.mode != 'none'
-        uses: blkndn/composite/setup-java-gradle@0000000000000000000000000000000000000000 # v0.0.0
+        uses: blkndn/composite/setup-java-gradle@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
         with:
           java-version: ${{ inputs.java-version }}
           java-distribution: ${{ inputs.java-distribution }}
@@ -504,7 +504,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Show what would be uploaded
-        uses: blkndn/composite/publish-maven-repository@0000000000000000000000000000000000000000 # v0.0.0
+        uses: blkndn/composite/publish-maven-repository@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
         with:
           directory: ${{ steps.staged.outputs.directory }}
           group: ${{ inputs.group }}
@@ -586,7 +586,7 @@ jobs:
           echo "The artifacts arrived unchanged (SHA-256 of their checksum list: $digest)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the staged repository
-        uses: blkndn/composite/publish-maven-repository@0000000000000000000000000000000000000000 # v0.0.0
+        uses: blkndn/composite/publish-maven-repository@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
         with:
           directory: ${{ steps.staged.outputs.directory }}
           group: ${{ inputs.group }}
