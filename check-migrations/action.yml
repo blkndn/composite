@@ -1,0 +1,64 @@
+name: Check migrations
+description: >-
+  Judges the Flyway schema migrations that a change adds or edits, comparing a base snapshot with a head snapshot of one or more migration folders. The calling job must check out the code; with a base commit it needs the history of that commit (fetch-depth 0, or a fetch of the base) and, to check a marker's release, the tags.
+inputs:
+  directories:
+    description: The migration folders, relative to the repository root, one per line.
+    required: true
+  versions:
+    description: How versions are numbered, sequential or timestamp.
+    required: true
+  base:
+    description: The commit that holds the base snapshot. Leave empty to compare base-directory with head-directory.
+    required: false
+    default: ''
+  base-directory:
+    description: A tree that contains the folders of directories, as the base snapshot.
+    required: false
+    default: ''
+  head-directory:
+    description: A tree that contains the folders of directories, as the head snapshot. The markers file is read from it.
+    required: false
+    default: ''
+  markers:
+    description: The file of the contracting migrations' markers, relative to the head.
+    required: false
+    default: .contracting-migrations
+  classify-only:
+    description: Report the classes and never fail.
+    required: false
+    default: 'false'
+outputs:
+  report:
+    description: The JSON report, a list of objects with path, version, class, reasons and marker.
+    value: ${{ steps.check.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - name: Check the migrations
+      id: check
+      shell: bash
+      env:
+        DIRECTORIES: ${{ inputs.directories }}
+        VERSIONS: ${{ inputs.versions }}
+        BASE: ${{ inputs.base }}
+        BASE_DIRECTORY: ${{ inputs.base-directory }}
+        HEAD_DIRECTORY: ${{ inputs.head-directory }}
+        MARKERS: ${{ inputs.markers }}
+        CLASSIFY_ONLY: ${{ inputs.classify-only }}
+      run: |
+        args=(--versions "$VERSIONS" --markers "$MARKERS")
+        while IFS= read -r directory; do
+          if [ -n "$directory" ]; then
+            args+=(--directory "$directory")
+          fi
+        done <<< "$DIRECTORIES"
+        if [ -n "$BASE" ]; then
+          args+=(--base "$BASE")
+        else
+          args+=(--base-directory "$BASE_DIRECTORY" --head-directory "$HEAD_DIRECTORY")
+        fi
+        if [ "$CLASSIFY_ONLY" = true ]; then
+          args+=(--classify-only)
+        fi
+        python3 "$GITHUB_ACTION_PATH/check_migrations.py" "${args[@]}"

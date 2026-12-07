@@ -10,6 +10,10 @@ Shared CI building blocks of the Bulkynaden libraries (`blkndn/composite`):
 | `.github/workflows/dependabot-auto-merge.yml` | reusable workflow | this repository's `auto-merge.yml` |
 | `ci-result/` | composite action | the last job of this repository's `ci.yml` |
 | `lint-workflows/` | composite action | this repository's `ci.yml` |
+| `setup-java-gradle/` | composite action | a library's or an application's Gradle jobs |
+| `owner-branch/` | composite action | the job of a workflow that a ruleset requires, which judges a code owner's own pull requests |
+| `check-migrations/` | composite action | the pull-request check of a repository with Flyway migrations |
+| `publish-maven-repository/` | composite action | the publishing jobs of `library-release-built-once.yml` |
 
 ## Referencing a reusable workflow
 
@@ -401,6 +405,176 @@ Lints every workflow of the checked-out repository with actionlint 1.7.12 (its D
       - uses: blkndn/composite/lint-workflows@<full SHA of the composite tag>
 ```
 
+## `setup-java-gradle`
+
+One JDK and Gradle setup with one cache configuration: `actions/setup-java` followed by `gradle/actions/setup-gradle` with the basic cache provider. It does nothing else, and needs the repository checked out only if the caller's later steps do.
+
+| Input | Default | |
+|---|---|---|
+| `java-version` | `'25'` | the JDK version |
+| `java-distribution` | `corretto` | the JDK distribution |
+
+```yaml
+      - uses: blkndn/composite/setup-java-gradle@<full SHA of the composite tag>
+```
+
+Dependabot watches the folder of this action, because it pins the two third-party actions.
+
+## `owner-branch`
+
+Refuses a pull request that changes a file with an owner in `.github/CODEOWNERS` when that file's owner opened it, unless it comes from a branch of the repository under the owner prefix whose creation and update the rules reserve (see "This repository's CI" for how the check judges, what it reads and what it cannot read). It is the script of this repository's `owner-branch` job, held as an action.
+
+Input: `owner-prefix` (default `owner/`), the prefix of the reserved branches.
+
+The calling job must:
+
+- check out the commit under test, the merge of the pull request into its base, with `fetch-depth: 2` (`persist-credentials: false`);
+- grant `contents: read` and `pull-requests: read`.
+
+```yaml
+  owner-branch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@<full SHA of the action's tag>
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: blkndn/composite/owner-branch@<full SHA of the composite tag>
+```
+
+The job runs on `pull_request` and `merge_group`. The action takes the token, the event, the pull request and the queue's data from the `github` context.
+
+## `check-migrations`
+
+Judges the Flyway schema migrations that a change adds or edits, by comparing a base snapshot with a head snapshot of one or more migration folders. Versioned files (`V<version>__<description>.sql`) are judged; repeatable files (`R__<description>.sql`) and anything else in the folders are ignored. A version is digits separated by dots or underscores, compared as a tuple of integers (trailing zeros do not count: `1.0` is `1`).
+
+| Input | Default | |
+|---|---|---|
+| `directories` | required | the migration folders, relative to the repository root, one per line |
+| `versions` | required | `sequential` or `timestamp` |
+| `base` | | the commit of the base snapshot (git mode) |
+| `base-directory`, `head-directory` | | two trees that each contain the folders (directory mode, for rehearsals) |
+| `markers` | `.contracting-migrations` | the markers file, relative to the head |
+| `classify-only` | `false` | report the classes and never fail |
+
+Output `report`: the JSON of the table, a list of objects with `path`, `version`, `class`, `reasons` and `marker`.
+
+The calling job must check out the code; in git mode the base commit must be in the clone (`fetch-depth: 0`, or a fetch of the base) and, for the markers' releases, so must the tags. The snapshot of the head is the working tree.
+
+```yaml
+      - uses: actions/checkout@<full SHA of the action's tag>
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: blkndn/composite/check-migrations@<full SHA of the composite tag>
+        with:
+          directories: src/main/resources/db/migration
+          versions: sequential
+          base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+```
+
+`fetch-depth: 0` makes the base commit available on a pull request and on an entry of the merge queue; the `base` expression takes the pull request's base on one and the queue's base on the other, so the job works in a workflow that runs on both events.
+
+### Folders
+
+Each `directories` entry is normalised (`./db/migration/` is `db/migration`) and must be relative and without `..`, otherwise the check exits 2. A folder is read recursively, as Flyway reads its locations; versions and duplicates are judged per entry across its subfolders. A folder that exists in neither snapshot fails (a typo must not pass), exit 2 even with `classify-only`; one that exists only at the head, the first migration of a repository, is fine.
+
+### Not detected
+
+The check reads statements, not their effect. It does not see:
+
+- SQL run through `EXECUTE` or `format(…)` inside a `DO` block or a function;
+- `MERGE`;
+- new constraints that restrict existing rows (`CHECK`, `PRIMARY KEY`, a unique index).
+
+Known false alarms, which a marker passes: an identity column added `NOT NULL`, a view dropped and recreated, `ALTER INDEX … RENAME`.
+
+### Rules
+
+Every violation is reported with a `::error::` line naming the file and the rule, and a line in the job summary; the script evaluates everything and then exits 1.
+
+| Rule | A violation when |
+|---|---|
+| `applied-migration-changed` | a versioned migration of the base is missing at the head or its bytes differ (a rename shows as missing) |
+| `duplicate-version` | two versioned migrations of a folder have one version at the head |
+| `version-not-above-base` | `sequential`: a new migration's version is not greater than the highest version of the base in its folder |
+| `version-not-a-timestamp` | `timestamp`: a new migration's version is not exactly 14 digits forming a valid `yyyyMMddHHmmss` (it may sort below the base's versions) |
+| `blocks-a-delete` | a new migration creates a table, or adds a column or constraint (`ALTER TABLE … ADD`) to any table, with `REFERENCES` another table that it does not create and neither `ON DELETE CASCADE` nor `ON DELETE SET NULL` |
+| `contracting-without-marker` | a new contracting migration has no line in the markers file (a marker is only required for a new migration: one that is not new, or is additive, is never judged against it) |
+| `stale-marker` | a markers line names a file that does not exist at the head; a line for an existing file is accepted whatever its class |
+| `invalid-marker` | a markers line is not `<path> <release>` with a release like `v1.2.3` |
+| `unknown-release` | in git mode, a marker's release is not an existing tag |
+
+A new migration is *contracting* when one of its statements drops a table, column, schema, view, type or sequence; renames anything (`ALTER ... RENAME ...`); changes a column's type; sets `NOT NULL` on a column; adds a `NOT NULL` column without a `DEFAULT`; rewrites data (`UPDATE`, `DELETE FROM`, `TRUNCATE`); drops a function, procedure, policy or trigger, unless the same migration creates an object of the same kind and name (and, for a policy or trigger, table) in a later statement, which is a replacement (`create or replace function` never contracts); drops a domain or an extension; moves an object with `ALTER … SET SCHEMA`; drops a type's attribute; or drops anything with `CASCADE`, even when the object is recreated, because it removes dependants that the migration does not name. Otherwise it is *additive*. A statement on a table that the same migration creates (`CREATE TABLE IF NOT EXISTS` does not count: the table may already exist), including a policy or trigger of such a table, is additive. SQL is read case-insensitively; comments and single-quoted literals trigger nothing; the bodies of dollar-quoted strings are read as SQL, because a `DO` block or a function executes them.
+
+### Markers file
+
+One line per contracting migration: `<path of the migration relative to the repository root> <release>`, for example `src/main/resources/db/migration/V7__drop_legacy.sql v1.2.3`. The release is the one in which the code stopped using what the migration removes; in git mode it must be an existing tag, in directory mode only its format is checked. Blank lines are ignored; nothing else is allowed in the file.
+
+### Classifying a repository
+
+`--classify-only` reports the classes and exits 0 whatever it finds (violations become warnings). With Git's empty tree as the base it classifies every migration of a repository:
+
+```sh
+python3 check-migrations/check_migrations.py --directory <folder> --versions sequential --base 4b825dc642cb6eb9a060e54bf8d69288fbee4904 --classify-only
+```
+
+### Tests
+
+Standard library only, Python 3.9 and later:
+
+```sh
+python3 -m unittest discover -s check-migrations/tests -t check-migrations
+```
+
+The cases are the folders of `check-migrations/tests/fixtures/` (a `base` and a `head` tree each), the classifier's statements, and a run on a temporary Git repository with a tag. CI runs them in the job `scripts`.
+
+## `publish-maven-repository`
+
+Uploads a Maven repository that is already built and staged on disk, as Gradle's `maven-publish` writes it to a `file:` repository, to a Maven registry. It builds nothing and runs nothing of the repository it publishes: the bytes on disk are the bytes it sends.
+
+```yaml
+      - uses: blkndn/composite/publish-maven-repository@<full SHA of the composite tag>
+        with:
+          directory: staged/staging-repository
+          group: org.example
+          version: 1.2.3
+          artifacts: |
+            core
+            bom
+```
+
+1. **It refuses a stray file before sending anything.** For each artifact, the version folder `<group path>/<artifact>/<version>/` must exist and hold files, and the artifact-level `maven-metadata.xml` must exist. Any other file under `directory` (another version, an artifact that is not listed, a subfolder, a checksum file without its file) fails the run, naming each one.
+2. **It reads every file from the registry before the first upload.** Present with the same content: skipped, "already there" (a checksum file is compared by its value, whatever its case or trailing text). Present with another content: the run fails and nothing is sent; no file of a version is ever written over. Absent (HTTP 404): uploaded with `PUT`. Any other answer fails the run; a 5xx answer or a connection error (also a connection dropped mid-answer) is tried four times in all.
+3. **It uploads artifact by artifact, in the order of `artifacts`.** Inside an artifact: every file that is neither `.pom` nor `.module`, each followed by its checksum files, then the `.module`, then the `.pom`, so that a version whose POM the registry holds is complete; then the artifact-level `maven-metadata.xml`. List a BOM last.
+4. **`maven-metadata.xml` is merged, not copied.** When the registry holds one, the version is added to its `<versions>` (never twice), `<latest>` and `<release>` become the highest version by the numbers of its dotted parts (`5.10.0` above `5.9.0`) and `<lastUpdated>` is refreshed; when it already lists the version with `<latest>` and `<release>` right, it is left alone, and each of its four checksum files that the registry lacks or that does not match it is uploaded, replacing the registry's, which repairs an earlier run that stopped among them. When the registry holds none, the staged one is used, and it must list the version. It is uploaded with freshly computed `.md5`, `.sha1`, `.sha256` and `.sha512`: these four files and `maven-metadata.xml` are the only ones written over. The run prints the list of versions after the merge.
+5. **A dry run** reads the registry the same way and sends no `PUT`, and it still fails on what would fail a real run (a file with another content, a stray file).
+
+It ends with a Markdown table, on standard output and in the run summary: each file, its SHA-256 and "uploaded", "already there" or "would upload" (or "not sent" and "different in the registry" when the run fails).
+
+| Input | Default | Meaning |
+|---|---|---|
+| `directory` | required | root of the Maven repository layout on disk |
+| `registry` | `https://maven.pkg.github.com/<owner>/<repository>` of the calling repository | base URL of the registry |
+| `group` | required | Maven group id |
+| `version` | required | version to upload |
+| `artifacts` | required | space- or newline-separated artifact ids, uploaded in this order |
+| `dry-run` | `false` | read the registry and show what would be uploaded, without uploading |
+| `token` | `github.token` | token of the registry |
+
+Every input reaches the script, `publish_maven_repository.py` (Python 3.9 and later, standard library only), through the environment; it authenticates with HTTP Basic, the actor's name and `token`, never prints the token and does not send it on a redirect to another host. The calling job needs `packages: write` for a real run and `packages: read` for a dry run.
+
+### Tests
+
+```sh
+python3 -m unittest discover -s publish-maven-repository/tests -t publish-maven-repository
+```
+
+The script is unit-tested against a fake registry in memory and a repository layout in a temporary directory, not against a real registry. CI runs the tests in the job `scripts`.
+
 ## `dependabot-auto-merge.yml`
 
 Enables auto-merge, with a merge commit, on a pull request that Dependabot opened and whose update is minor or patch. It does nothing on any other pull request, or when the run was not started by Dependabot. The caller runs on `pull_request` and grants the job `contents: write` and `pull-requests: write`; the repository needs **Settings → General → Allow auto-merge**.
@@ -418,7 +592,7 @@ jobs:
 
 `main` is the only long-lived branch. A change is a task branch created from `main` and a pull request into `main`, which the merge queue merges with a merge commit once the entry's `ci` is green; a pull request that changes a file of `CODEOWNERS` also needs its owner's review on its last commit, or, when the owner opened it, has to come from a branch under `owner/`. `dev` and `integration` are frozen: nothing is merged into them any more.
 
-- `ci.yml`: on every pull request and on every entry of the merge queue, `lint` lints the workflows with `lint-workflows`, `owner-branch` judges a code owner's own pull requests (below), and the last job, `ci`, judges the jobs before it with `ci-result`. It takes both actions from a release of this repository, pinned to its commit, never from the branch under test; and the run that the organisation's ruleset requires takes `ci.yml` itself from `main`: a pull request cannot change the jobs that judge it. A change to `ci-result` or `lint-workflows` is therefore exercised only when a later pull request moves the pin to its release, by hand: Dependabot ignores this repository's own actions, or every release would bring a pull request that makes the next release. Every job is written in `ci.yml` itself: when a ruleset requires the workflow, a call to another workflow of the repository by its local path is read from the pull request, not from `main`.
+- `ci.yml`: on every pull request and on every entry of the merge queue, `lint` lints the workflows with `lint-workflows`, `owner-branch` judges a code owner's own pull requests (below), `scripts` runs the unit tests of the scripts of `check-migrations/` and `publish-maven-repository/`, and the last job, `ci`, judges the jobs before it with `ci-result`. It takes both actions from a release of this repository, pinned to its commit, never from the branch under test; and the run that the organisation's ruleset requires takes `ci.yml` itself from `main`: a pull request cannot change the jobs that judge it. A change to `ci-result` or `lint-workflows` is therefore exercised only when a later pull request moves the pin to its release, by hand: Dependabot ignores this repository's own actions, or every release would bring a pull request that makes the next release. Every job is written in `ci.yml` itself: when a ruleset requires the workflow, a call to another workflow of the repository by its local path is read from the pull request, not from `main`.
 - `release.yml`: on every push to `main`, which is every merge the queue makes, or started by hand on `main`, creates the next patch release (`gh release create` on the head of `main`, with generated notes) after the highest `vX.Y.Z` tag. Started on any other branch, it does nothing.
 - `merge-to-main.yml`: the old path, which merged `dev` into `main` on every push to `dev`. It has no trigger but a start by hand any more, and the rules of `main` refuse its merge.
 - `auto-merge.yml`: calls `dependabot-auto-merge.yml` for Dependabot's updates of the workflows into `main`.

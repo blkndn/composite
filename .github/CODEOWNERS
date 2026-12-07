@@ -1,3 +1,7 @@
 /.github/ @bulkynaden
 /ci-result/ @bulkynaden
 /lint-workflows/ @bulkynaden
+/setup-java-gradle/ @bulkynaden
+/owner-branch/ @bulkynaden
+/check-migrations/ @bulkynaden
+/publish-maven-repository/ @bulkynaden
