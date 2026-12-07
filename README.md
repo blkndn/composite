@@ -9,7 +9,6 @@ Shared CI building blocks of the Bulkynaden libraries (`blkndn/composite`):
 | `.github/workflows/dependabot-auto-merge.yml` | reusable workflow | this repository's `auto-merge.yml` |
 | `ci-result/` | composite action | the last job of this repository's `ci.yml` |
 | `lint-workflows/` | composite action | this repository's `ci.yml` |
-| `get-and-set-new-version/` | composite action (legacy) | spring-hierarchy, until it moves to `library-release.yml` |
 
 ## Referencing a reusable workflow
 
@@ -308,23 +307,4 @@ jobs:
 
 Every third-party action is pinned to a full commit SHA, followed by its version tag.
 
-## `get-and-set-new-version` (legacy)
-
-Fetches the latest version of a package from GitHub Packages, compares it with the current version and decides the new one: the next patch, unless the current version is ahead in major or minor. Libraries on `library-release.yml` no longer use it; it stays while spring-hierarchy does.
-
-### Inputs
-
-- `github_token` (**required**): token that reads the package versions from GitHub Packages.
-- `package_url` (**required**): API URL of the package versions, such as `https://api.github.com/orgs/blkndn/packages/maven/es.bulkynaden.spring.exceptions`.
-- `current_version` (**required**): the version in the build file, such as `1.0.0`.
-
-### Usage
-
-```yaml
-- name: Get the latest published version and decide the new one
-  uses: blkndn/composite/get-and-set-new-version@<full SHA of the composite tag>
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    package_url: 'https://api.github.com/orgs/blkndn/packages/maven/es.bulkynaden.spring.exceptions'
-    current_version: ${{ env.CURRENT_VERSION }}
-```
+The action `get-and-set-new-version`, the version step of the releases before `library-release.yml`, was removed after `v1.0.17`. A workflow that still names it pinned to that release or an earlier one keeps resolving it there.
