@@ -480,7 +480,7 @@ The calling job must check out the code; in git mode the base commit must be in 
 
 ### Folders
 
-Each `directories` entry is normalised (`./db/migration/` is `db/migration`) and must be relative and without `..`, otherwise the check exits 2. A folder is read recursively, as Flyway reads its locations; versions and duplicates are judged per entry across its subfolders. A folder that exists in neither snapshot fails (a typo must not pass), exit 2 even with `classify-only`; one that exists only at the head, the first migration of a repository, is fine.
+Each `directories` entry is normalised (`./db/migration/` is `db/migration`) and must be relative and without `..`, otherwise the check exits 2. A folder is read recursively, as Flyway reads its locations; versions and duplicates are judged per entry across its subfolders. A folder that exists in neither snapshot fails (a typo must not pass), exit 2 even with `classify-only`; one that exists only at the head, the first migration of a repository, is fine. A repository therefore adds the check together with its first migration, or commits the folder with a placeholder file first.
 
 ### Not detected
 
@@ -502,7 +502,7 @@ Every violation is reported with a `::error::` line naming the file and the rule
 | `duplicate-version` | two versioned migrations of a folder have one version at the head |
 | `version-not-above-base` | `sequential`: a new migration's version is not greater than the highest version of the base in its folder |
 | `version-not-a-timestamp` | `timestamp`: a new migration's version is not exactly 14 digits forming a valid `yyyyMMddHHmmss` (it may sort below the base's versions) |
-| `blocks-a-delete` | a new migration creates a table, or adds a column or constraint (`ALTER TABLE … ADD`) to any table, with `REFERENCES` another table that it does not create and neither `ON DELETE CASCADE` nor `ON DELETE SET NULL` |
+| `blocks-a-delete` | a new migration creates a table, or adds a column or constraint (`ALTER TABLE … ADD`) to any table, with `REFERENCES` another table that it does not create and neither `ON DELETE CASCADE` nor `ON DELETE SET NULL`; a reference to the table being created or altered is never one, and a line for the migration in the markers file lets it through, as it does a contracting migration |
 | `contracting-without-marker` | a new contracting migration has no line in the markers file (a marker is only required for a new migration: one that is not new, or is additive, is never judged against it) |
 | `stale-marker` | a markers line names a file that does not exist at the head; a line for an existing file is accepted whatever its class |
 | `invalid-marker` | a markers line is not `<path> <release>` with a release like `v1.2.3` |
@@ -512,7 +512,7 @@ A new migration is *contracting* when one of its statements drops a table, colum
 
 ### Markers file
 
-One line per contracting migration: `<path of the migration relative to the repository root> <release>`, for example `src/main/resources/db/migration/V7__drop_legacy.sql v1.2.3`. The release is the one in which the code stopped using what the migration removes; in git mode it must be an existing tag, in directory mode only its format is checked. Blank lines are ignored; nothing else is allowed in the file.
+One line per contracting migration, or per migration that a `blocks-a-delete` reference should not stop (the line is how a deliberate reference passes): `<path of the migration relative to the repository root> <release>`, for example `src/main/resources/db/migration/V7__drop_legacy.sql v1.2.3`. The release is the one in which the code stopped using what the migration removes, or after which the migration may be applied; in git mode it must be an existing tag, in directory mode only its format is checked. Blank lines are ignored; nothing else is allowed in the file.
 
 ### Classifying a repository
 
