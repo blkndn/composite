@@ -1,0 +1,42 @@
+name: Publish a Maven repository
+description: Uploads an already built Maven repository layout to a Maven registry without building anything, never writing over a file the registry holds.
+inputs:
+  directory:
+    description: Root of the Maven repository layout on disk, as Gradle's maven-publish writes it to a file repository.
+    required: true
+  registry:
+    description: Base URL of the Maven registry.
+    required: false
+    default: https://maven.pkg.github.com/${{ github.repository }}
+  group:
+    description: Maven group id of the artifacts.
+    required: true
+  version:
+    description: Version to upload.
+    required: true
+  artifacts:
+    description: Space- or newline-separated artifact ids, uploaded in this order.
+    required: true
+  dry-run:
+    description: Read the registry and show what would be uploaded, without sending any upload.
+    required: false
+    default: 'false'
+  token:
+    description: Token of the registry, sent with the actor's name through HTTP Basic authentication.
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Upload the Maven repository
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.directory }}
+        REGISTRY: ${{ inputs.registry }}
+        GROUP: ${{ inputs.group }}
+        VERSION: ${{ inputs.version }}
+        ARTIFACTS: ${{ inputs.artifacts }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        TOKEN: ${{ inputs.token }}
+        ACTOR: ${{ github.actor }}
+      run: python3 "$GITHUB_ACTION_PATH/publish_maven_repository.py"
