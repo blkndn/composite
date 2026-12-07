@@ -1,0 +1,751 @@
+name: Library release built once
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: Maven group id of the library, such as es.bulkynaden.
+        required: true
+        type: string
+      artifacts:
+        description: Newline-separated Gradle project names released with one version, each also its artifact id under group, uploaded in this order; list a BOM last.
+        required: true
+        type: string
+      consumers:
+        description: Comma- or newline-separated repositories of the same owner that receive a library-released dispatch.
+        required: false
+        type: string
+        default: ''
+      dry-run:
+        description: Build the next version and show what would be uploaded, without tagging, publishing, proposing or notifying.
+        required: false
+        type: boolean
+        default: false
+      rehearse:
+        description: With dry-run, patch rehearses a patch release when no change fragment is pending; empty otherwise.
+        required: false
+        type: string
+        default: ''
+      refusals:
+        description: Path, in the calling repository, of the Python script that reads the release facts as JSON on standard input and exits non-zero to refuse.
+        required: true
+        type: string
+      staging-task:
+        description: Gradle task that writes every listed artifact to the staging directory as a Maven repository layout.
+        required: false
+        type: string
+        default: publishAllPublicationsToStagingRepository
+      staging-directory:
+        description: Directory, relative to the repository root, that the staging task fills.
+        required: false
+        type: string
+        default: build/staging-repository
+      java-version:
+        description: JDK version of the build.
+        required: false
+        type: string
+        default: '25'
+      java-distribution:
+        description: JDK distribution of the build.
+        required: false
+        type: string
+        default: corretto
+      changie-version:
+        description: changie release to install, with the v prefix.
+        required: false
+        type: string
+        default: v1.26.0
+      app-client-id:
+        description: Client ID of the release GitHub App; required for a release that is not a dry run.
+        required: false
+        type: string
+        default: ''
+    secrets:
+      app-private-key:
+        description: Private key of the release GitHub App; required for a release that is not a dry run.
+        required: false
+    outputs:
+      version:
+        description: The released version, empty when nothing was released, also in a dry run.
+        value: ${{ jobs.prepare.outputs.released == 'true' && jobs.prepare.outputs.version || '' }}
+
+permissions: {}
+
+concurrency:
+  group: library-release-${{ github.repository }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    outputs:
+      released: ${{ steps.decide.outputs.released }}
+      mode: ${{ steps.decide.outputs.mode }}
+      version: ${{ steps.decide.outputs.version }}
+      tag: ${{ steps.decide.outputs.tag }}
+      sha: ${{ github.sha }}
+      digest: ${{ steps.checksums.outputs.digest }}
+      artifacts: ${{ steps.check-inputs.outputs.artifacts }}
+      fragments: ${{ steps.dependabot.outputs.count }}
+    steps:
+      - name: Check the inputs
+        id: check-inputs
+        env:
+          GROUP: ${{ inputs.group }}
+          ARTIFACTS: ${{ inputs.artifacts }}
+          CONSUMERS: ${{ inputs.consumers }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          REHEARSE: ${{ inputs.rehearse }}
+          REFUSALS: ${{ inputs.refusals }}
+          STAGING_TASK: ${{ inputs.staging-task }}
+          STAGING_DIRECTORY: ${{ inputs.staging-directory }}
+          CLIENT_ID: ${{ inputs.app-client-id }}
+          REF: ${{ github.ref }}
+        run: |
+          [[ "$GROUP" =~ ^es\.bulkynaden(\.[a-z][a-z0-9]*)*$ ]] || { echo "::error::group must be es.bulkynaden or one of its subgroups"; exit 1; }
+          lines=$(printf '%s\n' "$ARTIFACTS" | tr -d '\r' | sed -E 's/^[[:blank:]]+//; s/[[:blank:]]+$//; /^$/d')
+          [ -n "$lines" ] || { echo "::error::artifacts holds no artifact id"; exit 1; }
+          list=''
+          while IFS= read -r name; do
+            [[ "$name" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "::error::artifacts must hold one lower-case Maven artifact id per line"; exit 1; }
+            [[ " $list " != *" $name "* ]] || { echo "::error::artifacts lists $name more than once"; exit 1; }
+            list="$list $name"
+          done <<< "$lines"
+          consumers=$(printf '%s\n' "$CONSUMERS" | tr ',' '\n' | tr -d '[:blank:]\r' | sed '/^$/d')
+          if [ -n "$consumers" ]; then
+            while IFS= read -r repo; do
+              [[ "$repo" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::consumers holds an invalid repository name"; exit 1; }
+            done <<< "$consumers"
+          fi
+          case "$REHEARSE" in
+            '') ;;
+            patch)
+              [ "$DRY_RUN" = true ] || { echo "::error::rehearse: patch needs dry-run"; exit 1; }
+              ;;
+            *)
+              echo "::error::rehearse must be empty or patch"
+              exit 1
+              ;;
+          esac
+          if ! [[ "$REFUSALS" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || [[ "/$REFUSALS/" == *"/../"* ]]; then
+            echo "::error::refusals must be a relative path inside the repository"
+            exit 1
+          fi
+          [[ "$STAGING_TASK" =~ ^:?[A-Za-z0-9_-]+(:[A-Za-z0-9_-]+)*$ ]] || { echo "::error::staging-task must be a Gradle task name or path"; exit 1; }
+          if ! [[ "$STAGING_DIRECTORY" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || [[ "/$STAGING_DIRECTORY/" == *"/../"* ]] || [[ "/$STAGING_DIRECTORY/" == *"/./"* ]]; then
+            echo "::error::staging-directory must be a relative path inside the repository"
+            exit 1
+          fi
+          if [ "$DRY_RUN" != true ]; then
+            [ "$REF" = refs/heads/main ] || { echo "::error::A release runs only on main, and this run is on $REF; a dry run may run on any branch"; exit 1; }
+            [ -n "$CLIENT_ID" ] || { echo "::error::app-client-id is required for a release that is not a dry run"; exit 1; }
+          fi
+          echo "artifacts=${list# }" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the commit to release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install changie
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: ${{ inputs.changie-version }}
+
+      - name: Write the change fragments of Dependabot's merges
+        id: dependabot
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          since=''
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ $semver ]]; then
+              since=$tag
+              break
+            fi
+          done < <(git tag --merged HEAD --sort=-v:refname)
+          if [ -z "$since" ]; then
+            echo "No release tag yet: no Dependencies fragment is written."
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p .changes/unreleased "$RUNNER_TEMP/generated-fragments"
+          count=0
+          while IFS= read -r merge; do
+            read -r first second more <<< "$(git show -s --format=%P "$merge")"
+            if [ -z "$second" ] || [ -n "$more" ]; then
+              continue
+            fi
+            if [ "$(git show -s --format=%an "$second")" != 'dependabot[bot]' ]; then
+              continue
+            fi
+            if [ -n "$(git diff --name-only --diff-filter=A "$first" "$merge" -- .changes/unreleased/)" ]; then
+              continue
+            fi
+            subject=$(git show -s --format=%s "$second")
+            body="all: $subject"
+            quote="'"
+            name="Dependencies-dependabot-$merge.yaml"
+            printf "kind: Dependencies\nbody: '%s'\ntime: %s\n" "${body//$quote/$quote$quote}" "$(git show -s --format=%cI "$merge")" > ".changes/unreleased/$name"
+            cp ".changes/unreleased/$name" "$RUNNER_TEMP/generated-fragments/$name"
+            echo "Wrote .changes/unreleased/$name for the merge $merge: $body"
+            count=$((count + 1))
+          done < <(git rev-list --first-parent "$since..HEAD")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then
+            echo "Dependencies change fragments written for Dependabot's merges since $since that added none: $count." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep the generated change fragments
+        if: steps.dependabot.outputs.count != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: generated-fragments
+          path: ${{ runner.temp }}/generated-fragments
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Decide the release
+        id: decide
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+          REHEARSE: ${{ inputs.rehearse }}
+        run: |
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          latest=$(changie latest) || { echo "::error::changie could not read the released versions in .changes"; exit 1; }
+          if ! [[ "$latest" =~ $semver ]] || [ ! -f ".changes/$latest.md" ]; then
+            echo "::error::.changes has no released version; seed .changes/v<latest published>.md"
+            exit 1
+          fi
+          shopt -s nullglob
+          fragments=(.changes/unreleased/*.yaml)
+          if [ "${#fragments[@]}" -gt 0 ]; then
+            changie batch v0.0.0 --dry-run > /dev/null || { echo "::error::A change fragment in .changes/unreleased is invalid, for example its kind is unknown"; exit 1; }
+          fi
+          if [ "${#fragments[@]}" -eq 0 ] || ! grep -qE "^kind: *['\"]?(Breaking|Added|Deprecated|Fixed|Security|Dependencies)['\"]? *$" "${fragments[@]}"; then
+            if [ "$DRY_RUN" = true ] && [ "$REHEARSE" = patch ]; then
+              tag=$(changie next patch)
+              [[ "$tag" =~ $semver ]] || { echo "::error::changie returned an unexpected version"; exit 1; }
+              {
+                echo "Rehearsal: no change fragment with a releasable kind is pending, so this dry run rehearses a patch release, $tag."
+                echo
+              } >> "$GITHUB_STEP_SUMMARY"
+              {
+                echo "released=false"
+                echo "mode=rehearsal"
+                echo "tag=$tag"
+                echo "version=${tag#v}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if git rev-parse -q --verify "refs/tags/$latest" > /dev/null; then
+              since="$latest"
+              count=$(git rev-list --count "$latest..HEAD")
+            else
+              seed=$(git log -n 1 --format=%H --diff-filter=A -- ".changes/$latest.md")
+              since="the seed $latest (no release tag yet)"
+              if [ -n "$seed" ]; then
+                count=$(git rev-list --count "$seed..HEAD")
+              else
+                count=$(git rev-list --count HEAD)
+              fi
+            fi
+            commits=commits
+            if [ "$count" = 1 ]; then
+              commits=commit
+            fi
+            echo "Nothing to publish: $count $commits since $since."
+            {
+              echo "Nothing to publish: $count $commits since $since."
+              echo
+              echo "No change fragment in .changes/unreleased has a releasable kind (Breaking, Added, Deprecated, Fixed, Security or Dependencies)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "released=false"
+              echo "mode=none"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag=$(changie next auto)
+          [[ "$tag" =~ $semver ]] || { echo "::error::changie returned an unexpected version"; exit 1; }
+          if [ "$DRY_RUN" = true ]; then
+            {
+              echo "Dry run: the next release would be $tag."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "released=false"
+              echo "mode=dry-run"
+              echo "tag=$tag"
+              echo "version=${tag#v}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "Release $tag of $GITHUB_SHA."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "released=true"
+            echo "mode=release"
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Gather the release facts
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GROUP: ${{ inputs.group }}
+          ARTIFACTS: ${{ steps.check-inputs.outputs.artifacts }}
+          VERSION: ${{ steps.decide.outputs.version }}
+          TAG: ${{ steps.decide.outputs.tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          REF: ${{ github.ref }}
+        run: |
+          tag_exists=false
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            tag_exists=true
+          fi
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 1000 --json number,headRefName --jq '[.[] | select(.headRefName | test("^release/.*-changelog$")) | .number]')
+          published='[]'
+          read -ra names <<< "$ARTIFACTS"
+          for name in "${names[@]}"; do
+            url="https://maven.pkg.github.com/$GITHUB_REPOSITORY/${GROUP//.//}/$name/$VERSION/$name-$VERSION.pom"
+            status=$(curl -s -o /dev/null -w '%{http_code}' --config - "$url" <<< "user = \"$GITHUB_ACTOR:$GH_TOKEN\"" || true)
+            if [ "$status" = 200 ]; then
+              published=$(jq -c --arg name "$name" '. + [$name]' <<< "$published")
+            elif [ "$status" != 404 ]; then
+              echo "::warning::The registry answered HTTP $status for $GROUP:$name:$VERSION; continuing"
+            fi
+          done
+          jq -n --arg ref "$REF" --argjson dry_run "$DRY_RUN" --arg tag "$TAG" --argjson tag_exists "$tag_exists" --argjson open "$open" --argjson published "$published" \
+            '{ref: $ref, dry_run: $dry_run, tag: $tag, tag_exists: $tag_exists, open_changelog_pull_requests: $open, published: $published}' > "$RUNNER_TEMP/release-facts.json"
+          {
+            echo "Release facts:"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/release-facts.json"
+            echo '```'
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Ask the refusal script
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          REFUSALS: ${{ inputs.refusals }}
+        run: |
+          [ -f "$REFUSALS" ] || { echo "::error::The refusal script $REFUSALS does not exist in the repository"; exit 1; }
+          if python3 "$REFUSALS" < "$RUNNER_TEMP/release-facts.json" > "$RUNNER_TEMP/refusals.txt" 2>&1; then
+            cat "$RUNNER_TEMP/refusals.txt"
+            echo "The refusal script $REFUSALS accepts the release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          else
+            status=$?
+          fi
+          cat "$RUNNER_TEMP/refusals.txt"
+          echo "::error::The refusal script $REFUSALS refused the release (exit code $status)"
+          {
+            echo "Refused by $REFUSALS (exit code $status):"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/refusals.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Write the release notes
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+          MODE: ${{ steps.decide.outputs.mode }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-notes"
+          notes="$RUNNER_TEMP/release-notes/notes.md"
+          shopt -s nullglob
+          fragments=(.changes/unreleased/*.yaml)
+          if [ "$MODE" = rehearsal ] && [ "${#fragments[@]}" -eq 0 ]; then
+            printf '## %s\n\nRehearsal of a patch release: no change fragment is pending.\n' "$TAG" > "$notes"
+          else
+            changie batch "$TAG" --dry-run > "$notes"
+          fi
+          {
+            cat "$notes"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the release notes
+        if: steps.decide.outputs.mode != 'none'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes/notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Set up the JDK and Gradle
+        if: steps.decide.outputs.mode != 'none'
+        uses: blkndn/composite/setup-java-gradle@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
+        with:
+          java-version: ${{ inputs.java-version }}
+          java-distribution: ${{ inputs.java-distribution }}
+
+      - name: Build, test and stage the release
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.decide.outputs.version }}
+          STAGING_TASK: ${{ inputs.staging-task }}
+        run: ./gradlew build "$STAGING_TASK" "-PreleaseVersion=$VERSION"
+
+      - name: Check that the build changed no tracked file
+        if: steps.decide.outputs.mode != 'none'
+        run: |
+          changes=$(git status --porcelain --untracked-files=no)
+          if [ -n "$changes" ]; then
+            echo "$changes"
+            echo "::error::The build changed or deleted tracked files"
+            exit 1
+          fi
+
+      - name: Check the staged repository
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          GROUP: ${{ inputs.group }}
+          ARTIFACTS: ${{ steps.check-inputs.outputs.artifacts }}
+          VERSION: ${{ steps.decide.outputs.version }}
+          STAGING_DIRECTORY: ${{ inputs.staging-directory }}
+        run: |
+          read -ra names <<< "$ARTIFACTS"
+          absent=''
+          for name in "${names[@]}"; do
+            base="$STAGING_DIRECTORY/${GROUP//.//}/$name/$VERSION/$name-$VERSION"
+            if [ -f "$base.pom" ] && [ -f "$base.module" ]; then
+              echo "The build staged $GROUP:$name:$VERSION."
+            else
+              echo "::error::The build did not stage $GROUP:$name:$VERSION: $base.pom and .module are not both there. List each project by its exact name, which must also be its artifact id under group"
+              absent="$absent $name"
+            fi
+          done
+          [ -z "$absent" ]
+
+      - name: List the checksums of the staged repository
+        id: checksums
+        if: steps.decide.outputs.mode != 'none'
+        env:
+          STAGING_DIRECTORY: ${{ inputs.staging-directory }}
+        run: |
+          (cd "$STAGING_DIRECTORY" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$STAGING_DIRECTORY.sha256"
+          digest=$(sha256sum "$STAGING_DIRECTORY.sha256" | cut -d ' ' -f 1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Staged $(wc -l < "$STAGING_DIRECTORY.sha256") files; SHA-256 of their checksum list: $digest." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the staged repository
+        if: steps.decide.outputs.mode != 'none'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staged-repository
+          path: |
+            ${{ inputs.staging-directory }}
+            ${{ inputs.staging-directory }}.sha256
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+
+  verify:
+    needs: prepare
+    if: contains(fromJSON('["release", "dry-run", "rehearsal"]'), needs.prepare.outputs.mode)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: read
+    steps:
+      - name: Download the staged repository
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staged-repository
+          path: ${{ runner.temp }}/staged
+
+      - name: Check that the staged repository arrived unchanged
+        id: staged
+        env:
+          STAGING_DIRECTORY: ${{ inputs.staging-directory }}
+          DIGEST: ${{ needs.prepare.outputs.digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          name=$(basename "$STAGING_DIRECTORY")
+          directory="$RUNNER_TEMP/staged/$name"
+          [ -d "$directory" ] || { echo "::error::The artifact staged-repository holds no folder $name"; exit 1; }
+          (cd "$directory" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/received.sha256"
+          digest=$(sha256sum "$RUNNER_TEMP/received.sha256" | cut -d ' ' -f 1)
+          if [ "$digest" != "$DIGEST" ]; then
+            diff "$RUNNER_TEMP/staged/$name.sha256" "$RUNNER_TEMP/received.sha256" || true
+            echo "::error::The staged repository changed after the build: the SHA-256 of its checksum list is $digest, and prepare computed $DIGEST"
+            exit 1
+          fi
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+          {
+            echo "Version $VERSION, built from $SHA."
+            echo
+            echo "The artifacts arrived unchanged: the SHA-256 of their checksum list is $digest, as prepare computed."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show what would be uploaded
+        uses: blkndn/composite/publish-maven-repository@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
+        with:
+          directory: ${{ steps.staged.outputs.directory }}
+          group: ${{ inputs.group }}
+          version: ${{ needs.prepare.outputs.version }}
+          artifacts: ${{ needs.prepare.outputs.artifacts }}
+          dry-run: 'true'
+
+      - name: Say that nothing left the run
+        if: needs.prepare.outputs.mode != 'release'
+        run: echo "Nothing was tagged, published, proposed or sent." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the commit that was built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          if ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2> "$RUNNER_TEMP/tag-error"); then
+            type=$(jq -r '.object.type' <<< "$ref")
+            target=$(jq -r '.object.sha' <<< "$ref")
+            if [ "$type" = tag ]; then
+              target=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$target" --jq '.object.sha')
+            fi
+            if [ "$target" != "$SHA" ]; then
+              echo "::error::The tag $TAG already exists and points at $target, not at the commit that was built, $SHA"
+              exit 1
+            fi
+            echo "The tag $TAG already points at $SHA." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! grep -q 'HTTP 404' "$RUNNER_TEMP/tag-error"; then
+            cat "$RUNNER_TEMP/tag-error"
+            echo "::error::Could not read the tag $TAG"
+            exit 1
+          fi
+          object=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$TAG" -f message="Release $TAG" -f object="$SHA" -f type=commit --jq '.sha')
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent
+          echo "Tagged $SHA as $TAG." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [prepare, verify, tag]
+    if: needs.prepare.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      - name: Download the staged repository
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staged-repository
+          path: ${{ runner.temp }}/staged
+
+      - name: Check that the staged repository arrived unchanged
+        id: staged
+        env:
+          STAGING_DIRECTORY: ${{ inputs.staging-directory }}
+          DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: |
+          name=$(basename "$STAGING_DIRECTORY")
+          directory="$RUNNER_TEMP/staged/$name"
+          [ -d "$directory" ] || { echo "::error::The artifact staged-repository holds no folder $name"; exit 1; }
+          (cd "$directory" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/received.sha256"
+          digest=$(sha256sum "$RUNNER_TEMP/received.sha256" | cut -d ' ' -f 1)
+          if [ "$digest" != "$DIGEST" ]; then
+            diff "$RUNNER_TEMP/staged/$name.sha256" "$RUNNER_TEMP/received.sha256" || true
+            echo "::error::The staged repository changed after the build: the SHA-256 of its checksum list is $digest, and prepare computed $DIGEST"
+            exit 1
+          fi
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+          echo "The artifacts arrived unchanged (SHA-256 of their checksum list: $digest)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the staged repository
+        uses: blkndn/composite/publish-maven-repository@f3e38317066d3fb6fbe7fdb8c14c46f82b5d1699 # v1.0.19
+        with:
+          directory: ${{ steps.staged.outputs.directory }}
+          group: ${{ inputs.group }}
+          version: ${{ needs.prepare.outputs.version }}
+          artifacts: ${{ needs.prepare.outputs.artifacts }}
+          dry-run: 'false'
+
+  github-release:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The GitHub Release $TAG already exists."
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes/notes.md"
+
+  changelog:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      deployment: false
+    permissions: {}
+    steps:
+      - name: Create the App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the commit that was built
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Install changie
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: ${{ inputs.changie-version }}
+
+      - name: Put back the generated change fragments
+        if: needs.prepare.outputs.fragments != '0' && needs.prepare.outputs.fragments != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: generated-fragments
+          path: .changes/unreleased
+
+      - name: Download the release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes
+
+      - name: Propose the changelog
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          branch="release/$TAG-changelog"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state all --json number,state --jq '.[0] | select(. != null) | "#\(.number) (\(.state))"')
+          if [ -n "$existing" ]; then
+            echo "The pull request of $branch already exists: $existing." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null; then
+            echo "The branch $branch already exists; opening its pull request."
+          else
+            changie batch "$TAG"
+            changie merge
+            user_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+            git config user.name "${APP_SLUG}[bot]"
+            git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git add -A -- .changes CHANGELOG.md
+            git commit -m "Changelog of $TAG"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "Changelog of $TAG" --body-file "$RUNNER_TEMP/release-notes/notes.md")
+          echo "Proposed the changelog of $TAG: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  notify-consumers:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.mode == 'release' && inputs.consumers != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: release
+      deployment: false
+    permissions: {}
+    steps:
+      - name: Check the consumers
+        id: consumers
+        env:
+          CONSUMERS: ${{ inputs.consumers }}
+          CLIENT_ID: ${{ inputs.app-client-id }}
+        run: |
+          [ -n "$CLIENT_ID" ] || { echo "::error::app-client-id is required when consumers is set"; exit 1; }
+          list=$(printf '%s\n' "$CONSUMERS" | tr ',' '\n' | tr -d '[:blank:]\r' | sed '/^$/d')
+          [ -n "$list" ] || { echo "::error::consumers holds no repository name"; exit 1; }
+          while IFS= read -r repo; do
+            [[ "$repo" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::consumers holds an invalid repository name"; exit 1; }
+          done <<< "$list"
+          {
+            echo "list<<CONSUMERS_END"
+            echo "$list"
+            echo "CONSUMERS_END"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create the App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.consumers.outputs.list }}
+          permission-contents: write
+
+      - name: Send library-released to each consumer
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          LIST: ${{ steps.consumers.outputs.list }}
+          OWNER: ${{ github.repository_owner }}
+          GROUP: ${{ inputs.group }}
+          ARTIFACTS: ${{ needs.prepare.outputs.artifacts }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          read -ra names <<< "$ARTIFACTS"
+          artifact=${names[${#names[@]} - 1]}
+          failed=''
+          while IFS= read -r repo; do
+            if gh api -X POST "repos/$OWNER/$repo/dispatches" -f event_type=library-released -f "client_payload[group]=$GROUP" -f "client_payload[artifact]=$artifact" -f "client_payload[version]=$VERSION" -f "client_payload[repository]=${GITHUB_REPOSITORY#*/}" --silent; then
+              echo "Sent library-released for $GROUP:$artifact:$VERSION to $OWNER/$repo."
+            else
+              echo "::error::Could not send library-released to $OWNER/$repo"
+              failed="$failed $repo"
+            fi
+          done <<< "$LIST"
+          [ -z "$failed" ]

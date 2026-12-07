@@ -11,7 +11,9 @@ Rules, each reported with a GitHub ::error:: line and a line of the summary:
   version-not-above-base      sequential: a new version is not above the highest of the base
   version-not-a-timestamp     timestamp: a new version is not a valid yyyyMMddHHmmss
   blocks-a-delete             a table the migration creates, or a column or constraint it adds to any
-                              table, references another table without ON DELETE CASCADE or SET NULL
+                              table, references another table (not the table itself) without ON DELETE
+                              CASCADE or SET NULL; a line in the markers file lets it through, as it
+                              does a contracting migration
   contracting-without-marker  a new contracting migration has no line in the markers file
   stale-marker                a markers line names a file that does not exist at the head
   invalid-marker              a markers line is not "<path> <release>" with a release like v1.2.3
@@ -146,19 +148,23 @@ def clean(sql):
                     j += 1
             out.append(re.sub(r"\W", "_", "".join(name)))
             i = j + 1
-        elif c == "$" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+        elif c == "$" and DOLLAR.match(sql, i) and (
+            tags or i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")
+        ):
             m = DOLLAR.match(sql, i)
-            if m:
-                tag = m.group(1) or ""
-                if tags and tags[-1] == tag:
-                    tags.pop()
-                else:
-                    tags.append(tag)
+            tag = m.group(1) or ""
+            attached = i > 0 and (sql[i - 1].isalnum() or sql[i - 1] == "_")
+            if tags and tags[-1] == tag:
+                tags.pop()
                 out.append(" ")
                 i = m.end()
-            else:
+            elif attached:
                 out.append(c)
                 i += 1
+            else:
+                tags.append(tag)
+                out.append(" ")
+                i = m.end()
         else:
             out.append(c)
             i += 1
@@ -315,6 +321,7 @@ def blocking_references(st, created):
     else:
         alter = ALTER_TABLE.search(st)
         if alter:
+            own.add(last(alter.group(1)))
             for action in top_level_split(alter.group(2)):
                 if re.match(r"add\b", action):
                     scopes.append(action)
@@ -444,6 +451,7 @@ class Findings:
 def judge(args):
     findings = Findings()
     rows = []
+    blocked_by = {}
     git_mode = args.base is not None
     head_root = "." if git_mode else args.head_directory
     base_root = args.base_directory
@@ -483,8 +491,7 @@ def judge(args):
             elif not valid_timestamp(version):
                 findings.add("version-not-a-timestamp", path, "version " + version + " is not a valid yyyyMMddHHmmss timestamp")
             result = classify_sql(data.decode("utf-8", "replace"))
-            for target in result["blocks"]:
-                findings.add("blocks-a-delete", path, "it references " + target + " without ON DELETE CASCADE or ON DELETE SET NULL, so rows of " + target + " could no longer be deleted")
+            blocked_by[path] = result["blocks"]
             rows.append({
                 "path": path,
                 "version": ".".join(map(str, version_key(version))),
@@ -506,6 +513,9 @@ def judge(args):
         row["marker"] = markers.get(row["path"])
         if row["class"] == "contracting" and row["marker"] is None:
             findings.add("contracting-without-marker", row["path"], "it contracts the schema (" + "; ".join(row["reasons"]) + ") and " + args.markers + " has no line for it")
+        if row["marker"] is None:
+            for target in blocked_by[row["path"]]:
+                findings.add("blocks-a-delete", row["path"], "it references " + target + " without ON DELETE CASCADE or ON DELETE SET NULL, so rows of " + target + " could no longer be deleted; a line in " + args.markers + " lets it through")
     return rows, findings
 
 

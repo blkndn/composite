@@ -139,6 +139,15 @@ class FixtureCases(unittest.TestCase):
         self.assertRefused(result, "blocks-a-delete")
         self.assertIn("customers", result.stdout)
 
+    def test_reference_that_blocks_a_delete_says_that_a_marker_lets_it_through(self):
+        result = fixture("blocks-a-delete")
+        self.assertIn("a line in .contracting-migrations lets it through", result.stdout)
+
+    def test_reference_that_blocks_a_delete_is_accepted_with_a_marker(self):
+        result = fixture("blocks-a-delete-with-marker")
+        self.assertAccepted(result)
+        self.assertIn("| `db/migration/V2__orders.sql` | additive | - | v1.2.3 |", result.stdout)
+
     def test_reference_that_blocks_a_delete_is_found_on_a_column_added_to_a_created_table(self):
         self.assertRefused(fixture("blocks-a-delete-alter"), "blocks-a-delete")
 
@@ -330,6 +339,20 @@ class Classification(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
 
+    def test_closing_dollar_tag_after_a_letter_or_digit_is_recognised(self):
+        for sql in (
+            "create function f() returns int as $$ begin return 1; end$$ language plpgsql;"
+            " insert into t values ('price $$ x'); drop table u;",
+            "create function f() returns int as $f$ select 1$f$ language sql; drop table u;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
+
+    def test_dollar_after_an_identifier_character_opens_nothing(self):
+        sql = "select a$$b from t; select 1 as c$d$ from t; insert into t values ('x'); alter table t add column e int;"
+        self.assertEqual(check_migrations.classify_sql(sql)["class"], "additive")
+        self.assertEqual(check_migrations.classify_sql("select a$$b; drop table u;")["class"], "contracting")
+
     def test_table_created_if_not_exists_is_not_exempt(self):
         sql = "create table if not exists t (id int); alter table t drop column name;"
         self.assertEqual(check_migrations.classify_sql(sql)["class"], "contracting")
@@ -342,6 +365,9 @@ class Classification(unittest.TestCase):
             ("alter table s add constraint k foreign key (a) references u (id) on delete cascade", []),
             ("create table u (id int); alter table s add column a bigint references u (id)", []),
             ("create table if not exists t (a int references t (id))", []),
+            ("alter table t add column p bigint references t (id)", []),
+            ("alter table s.t add column p bigint references t (id)", []),
+            ("create table t (id int, p int references t (id))", []),
         ):
             with self.subTest(sql=sql):
                 self.assertEqual(check_migrations.classify_sql(sql)["blocks"], expected)
