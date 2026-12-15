@@ -16,7 +16,7 @@ Rules, each reported with a GitHub ::error:: line and a line of the summary:
                               does a contracting migration
   contracting-without-marker  a new contracting migration has no line in the markers file
   stale-marker                a markers line names a file that does not exist at the head
-  invalid-marker              a markers line is not "<path> <release>" with a release like v1.2.3
+  invalid-marker              a markers line is not "<path> <release>" with a release like v1.2.3 or v2026.12.14.2
   unknown-release             in git mode, a marker's release is not an existing tag
 
 Usage:
@@ -51,7 +51,7 @@ import subprocess
 import sys
 
 VERSIONED = re.compile(r"^V(\d+(?:[._]\d+)*)__(.+)\.sql$")
-RELEASE = re.compile(r"^v\d+\.\d+\.\d+$")
+RELEASE = re.compile(r"^v\d+(?:\.\d+){2,3}$")
 DOLLAR = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 
 IDENT = r"\w+(?:\.\w+)*"
@@ -503,7 +503,7 @@ def judge(args):
     markers_path = os.path.join(head_root, args.markers)
     markers, problems = read_markers(markers_path)
     for number, text in problems:
-        findings.add("invalid-marker", args.markers, "line " + str(number) + " is not '<path> <release>' with a release like v1.2.3: " + text)
+        findings.add("invalid-marker", args.markers, "line " + str(number) + " is not '<path> <release>' with a release like v1.2.3 or v2026.12.14.2: " + text)
     for path, release in sorted(markers.items()):
         if not os.path.isfile(os.path.join(head_root, path)):
             findings.add("stale-marker", args.markers, path + " does not exist at the head")
