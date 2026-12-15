@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s check-migrations/tests -t check-migrations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,27 @@ class FixtureCases(unittest.TestCase):
 
     def test_malformed_marker_line_is_refused(self):
         self.assertRefused(fixture("invalid-marker"), "invalid-marker")
+
+    def run_with_marker(self, release):
+        with tempfile.TemporaryDirectory() as temp:
+            case = os.path.join(temp, "case")
+            shutil.copytree(os.path.join(FIXTURES, "contracting-with-marker"), case)
+            with open(os.path.join(case, "head", ".contracting-migrations"), "w") as handle:
+                handle.write(FOLDER + "/V2__drop_name.sql " + release + "\n")
+            return run(["--versions", "sequential", "--directory", FOLDER,
+                        "--base-directory", os.path.join(case, "base"), "--head-directory", os.path.join(case, "head")])
+
+    def test_release_with_three_or_four_numeric_parts_is_accepted(self):
+        for release in ("v1.2.3", "v2026.12.14.2", "v10.0.0.0"):
+            with self.subTest(release=release):
+                result = self.run_with_marker(release)
+                self.assertAccepted(result)
+                self.assertIn("| contracting | drop column customers.name | " + release + " |", result.stdout)
+
+    def test_release_of_another_shape_is_refused(self):
+        for release in ("v1.2", "v1.2.3.4.5", "1.2.3", "v1.2.x", "v1.2.3.", "v1..3", "v1.2.3-rc1"):
+            with self.subTest(release=release):
+                self.assertRefused(self.run_with_marker(release), "invalid-marker")
 
     def test_changed_repeatable_migration_is_accepted(self):
         result = fixture("repeatable-changed")
@@ -440,6 +462,22 @@ class GitMode(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("| contracting | drop column customers.id | v1.0.0 |", result.stdout)
+
+    def test_marker_with_an_existing_four_part_tag_is_accepted(self):
+        self.git("tag", "v2026.12.14.2")
+        self.write(FOLDER + "/V2__drop.sql", "alter table customers drop column id;\n")
+        self.write(".contracting-migrations", FOLDER + "/V2__drop.sql v2026.12.14.2\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| contracting | drop column customers.id | v2026.12.14.2 |", result.stdout)
+
+    def test_marker_with_a_missing_four_part_tag_is_refused(self):
+        self.write(FOLDER + "/V2__drop.sql", "alter table customers drop column id;\n")
+        self.write(".contracting-migrations", FOLDER + "/V2__drop.sql v2026.12.14.2\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("title=unknown-release::", result.stdout)
+        self.assertNotIn("title=invalid-marker::", result.stdout)
 
     def test_folder_written_with_a_leading_dot_is_still_matched(self):
         self.write(FOLDER + "/V1__init.sql", "create table customers (id bigint);\n")
